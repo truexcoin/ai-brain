@@ -1,11 +1,12 @@
--- The Brain's database. Run once in a new Supabase project (SQL Editor → New query → Run).
+-- The Brain's database. setup.sh runs this for you; or paste it into Supabase (SQL Editor → Run).
+-- Safe to run again: it only adds what's missing.
 -- Everything is read and written only by the `brain` edge function: row level security is on with
 -- no policies, so the public API keys can't touch any of it.
 
 create extension if not exists vector with schema extensions;
 
 -- Memories: one lasting fact each, with a 384-number embedding (gte-small, made inside Supabase).
-create table public.memories (
+create table if not exists public.memories (
   id bigint generated always as identity primary key,
   content text not null check (length(content) between 1 and 2000),
   category text not null default 'general',
@@ -15,9 +16,9 @@ create table public.memories (
   fts tsvector generated always as (to_tsvector('english', content || ' ' || category)) stored,
   embedding extensions.vector(384)
 );
-create index memories_fts_idx on public.memories using gin (fts);
-create index memories_updated_idx on public.memories (updated_at desc);
-create index memories_embedding_idx on public.memories using hnsw (embedding extensions.vector_ip_ops);
+create index if not exists memories_fts_idx on public.memories using gin (fts);
+create index if not exists memories_updated_idx on public.memories (updated_at desc);
+create index if not exists memories_embedding_idx on public.memories using hnsw (embedding extensions.vector_ip_ops);
 
 -- When a memory's text changes by hand (without a new embedding), clear the old embedding so the
 -- function makes a fresh one.
@@ -31,19 +32,20 @@ begin
   return new;
 end;
 $$;
+drop trigger if exists memories_clear_stale_embedding on public.memories;
 create trigger memories_clear_stale_embedding before update on public.memories
   for each row execute function public.memories_clear_stale_embedding();
 
 -- Keys: only SHA-256 hashes are stored. Each AI connector or website gets its own key;
 -- delete a row to cut that one off.
-create table public.brain_keys (
+create table if not exists public.brain_keys (
   key_hash text primary key,
   label text not null,
   created_at timestamptz not null default now()
 );
 
 -- The to-do list (Mac app, widget, and the add_task / complete_task tools).
-create table public.tasks (
+create table if not exists public.tasks (
   id bigint generated always as identity primary key,
   title text not null check (char_length(title) between 1 and 300),
   notes text check (notes is null or char_length(notes) <= 2000),
@@ -55,7 +57,7 @@ create table public.tasks (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
-create index tasks_open_idx on public.tasks (done, due nulls last, priority desc);
+create index if not exists tasks_open_idx on public.tasks (done, due nulls last, priority desc);
 
 alter table public.memories enable row level security;
 alter table public.brain_keys enable row level security;

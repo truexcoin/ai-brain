@@ -8,6 +8,12 @@
 !/serve.py
 !/claude.py
 !/dashboard.sh
+!/setup.sh
+!/tools/
+!/CLAUDE.md
+!/.claude/
+/.claude/*
+!/.claude/skills/
 !/web/
 !/supabase/
 /supabase/*

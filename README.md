@@ -31,7 +31,28 @@ python3 serve.py --demo
 Open http://localhost:4747. This runs on made-up data and nothing leaves your computer. Ask and
 Tidy use a stand-in for Claude, so they cost nothing.
 
-## Make your own Brain
+## Set up your own with one command
+
+You need Python 3.10+, the [Supabase CLI](https://supabase.com/docs/guides/cli)
+(`brew install supabase/tap/supabase`) and a free [Supabase](https://supabase.com) account.
+
+```sh
+./setup.sh
+```
+
+It signs you in to Supabase, makes a project, sets up the database, deploys the connector and makes
+a key each for Claude, ChatGPT and the dashboard (saved in `my-connectors.txt`, which is never
+committed). It can also save an Anthropic key for Ask and Tidy, and connect Claude Code to your
+Brain. Then it opens your dashboard. It takes about 5 minutes, and it's safe to run again: it picks
+up where it left off and keeps your keys. `./setup.sh --help` lists the options.
+
+**With Claude Code:** open this folder in Claude Code and type `/setup-brain`. Claude asks a couple
+of questions and runs the setup for you, without your keys passing through the chat.
+
+When it's done, paste the "claude" address from `my-connectors.txt` into Claude (Settings >
+Connectors > Add custom connector) and the "chatgpt" one into ChatGPT.
+
+## Set it up by hand
 
 This takes about 15 minutes. Supabase's free plan is enough.
 
