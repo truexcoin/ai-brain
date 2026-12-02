@@ -54,11 +54,17 @@ Connectors > Add custom connector) and the "chatgpt" one into ChatGPT.
 
 ## No server? Use the Mac app
 
+**[Download Brain for Mac](https://github.com/truexcoin/ai-brain/releases/latest/download/Brain-mac.zip)**
+(macOS 26 or later). Unzip it and drag Brain into Applications. The app isn't notarized by Apple
+yet, so the first time you open it macOS says it can't check it: click Done, open System Settings >
+Privacy & Security, scroll down and click **Open Anyway** next to Brain. You only do this once.
+
 The Mac app can do the whole setup itself and then be the dashboard, so you don't need a server or
 the command line after building it. Choose **Set Up a New Brain**, paste a Supabase access token, and
 it makes the project, database, connector and keys, then shows the addresses to paste into Claude
 and ChatGPT. Ask, Tidy and Suggest Tasks use your own Claude Code (and your Claude plan) if it's
-installed and signed in, or an Anthropic API key. See [`mac/README.md`](mac/README.md) to build it.
+installed and signed in, or an Anthropic API key. To build it yourself instead, see
+[`mac/README.md`](mac/README.md).
 
 ## Set it up by hand
 

@@ -88,6 +88,7 @@ struct RootView: View {
 struct SignInView: View {
     var back: (() -> Void)? = nil
     @Environment(AppModel.self) private var model
+    @State private var address = Brain.hasServer ? (Brain.server.host() ?? "") + (Brain.server.path == "/" ? "" : Brain.server.path) : ""
     @State private var password = ""
     @State private var busy = false
     @State private var error: String?
@@ -107,9 +108,14 @@ struct SignInView: View {
                     .symbolEffect(.breathe, isActive: !busy)
                 VStack(spacing: 6) {
                     Text("Connect to your Brain").font(.title.bold())
-                    Text("Enter your Brain dashboard password. This Mac gets its own key, so you only do this once.")
+                    Text("Enter your Brain dashboard's address and password. This Mac gets its own key, so you only do this once.")
                         .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
+                TextField("Dashboard address, like brain.example.com", text: $address)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .textContentType(.URL)
+                    .disabled(busy)
                 SecureField("Password", text: $password)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.large)
@@ -124,9 +130,7 @@ struct SignInView: View {
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.large)
-                .disabled(password.isEmpty || busy)
-                Text("Connects to \(Brain.server.host() ?? "your Brain").")
-                    .font(.caption).foregroundStyle(.tertiary)
+                .disabled(password.isEmpty || address.isEmpty || busy)
             }
             .padding(32)
             .frame(width: 400)
@@ -137,6 +141,10 @@ struct SignInView: View {
 
     private func connect() {
         guard !password.isEmpty, !busy else { return }
+        guard Brain.setServer(address) != nil else {
+            error = "Enter your dashboard's https address, like brain.example.com."
+            return
+        }
         busy = true
         error = nil
         Task {

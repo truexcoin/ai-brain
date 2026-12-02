@@ -1,6 +1,10 @@
 # Brain for Mac
 
-A native Mac app and desktop widget for your Brain. Needs macOS 26 and Xcode 26 or later.
+A native Mac app and desktop widget for your Brain. Needs macOS 26 or later.
+
+**[Download it](https://github.com/truexcoin/ai-brain/releases/latest/download/Brain-mac.zip)**, unzip
+it and drag Brain into Applications. It isn't notarized yet, so the first time, open System Settings >
+Privacy & Security and click **Open Anyway** next to Brain. Or build your own (below; needs Xcode 26).
 
 It works two ways, chosen on the first screen:
 
@@ -34,8 +38,8 @@ It works two ways, chosen on the first screen:
    - `DEVELOPMENT_TEAM`: your Apple team ID (Xcode > Settings > Accounts; a free account works for
      running on your own Mac).
    - `BRAIN_BUNDLE_ID`: any reverse-domain name, such as `com.yourname.brain`.
-   - `BRAIN_SERVER`: your dashboard's https address, if you have one. Only "Connect to My Brain
-     Website" uses it; leave it as it is otherwise.
+   - `BRAIN_SERVER`: your dashboard's https address, if you have one. It only fills in the address
+     on the "Connect to My Brain Website" screen; you can type any address there.
 3. Build and install:
 
 ```sh

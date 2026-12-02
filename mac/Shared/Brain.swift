@@ -9,13 +9,35 @@ enum Brain {
     /// The dashboard address, fixed at build time (BRAIN_SERVER in project.yml), so nothing on this Mac
     /// can point the app somewhere else. Debug builds only: a `server` key in the app group's defaults
     /// points the app and the widget at a local demo server for testing.
+    /// The dashboard's address: the one typed at sign-in, else the one built in (BRAIN_SERVER).
     static var server: URL {
-        #if DEBUG
-        if let s = UserDefaults(suiteName: group)?.string(forKey: "server"), let u = URL(string: s) { return u }
-        #endif
+        if let s = UserDefaults(suiteName: group)?.string(forKey: "server"), let u = URL(string: s), u.host() != nil {
+            #if DEBUG
+            return u
+            #else
+            if u.scheme == "https" { return u }
+            #endif
+        }
         if let s = Bundle.main.object(forInfoDictionaryKey: "BrainServer") as? String,
            let u = URL(string: s), u.scheme == "https", u.host() != nil { return u }
         return URL(string: "https://invalid.example")!
+    }
+
+    static var hasServer: Bool { server.host() != "invalid.example" }
+
+    /// Saves the address typed at sign-in. Returns nil unless it's an https address.
+    static func setServer(_ text: String) -> URL? {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.contains("://") { t = "https://" + t }
+        guard var c = URLComponents(string: t), c.host?.contains(".") == true else { return nil }
+        #if !DEBUG
+        guard c.scheme == "https" else { return nil }
+        #endif
+        c.query = nil; c.fragment = nil
+        if !c.path.hasSuffix("/") { c.path += "/" }
+        guard let u = c.url else { return nil }
+        UserDefaults(suiteName: group)?.set(u.absoluteString, forKey: "server")
+        return u
     }
 
     /// "Set up a new Brain" mode: the app is its own server and talks to the Brain on Supabase directly.
