@@ -1,0 +1,331 @@
+// Import: bring in what ChatGPT or Claude already knows. Drop a data export (or the reply to the
+// import prompt), choose which memories to keep, then Import. Nothing is saved before that.
+import SwiftUI
+import UniformTypeIdentifiers
+
+@Observable @MainActor
+final class ImportModel {
+    var items: [ImportItem] = []
+    var status: String?
+    var error: String?
+    var working = false
+    var importing = false
+    var done: String?
+    var reply = ""
+    private var job: Task<Void, Never>?
+
+    var chosenCount: Int { items.filter { $0.chosen && !$0.secret }.count }
+
+    func open(_ url: URL, brain: BrainModel) {
+        let existing = Set(brain.memories.map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let notes = Self.notes(brain.memories)
+        let topics = Self.topics(brain)
+        start { [weak self] in
+            guard let self else { return }
+            self.status = "Reading \(url.lastPathComponent)…"
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let read: (items: [ImportItem]?, digest: ChatDigest?)
+            do { read = try await Task.detached { try ChatImport.read(url, existing: existing) }.value }
+            catch { self.error = error.localizedDescription; return }
+            if let items = read.items { self.show(items); return }
+            guard let digest = read.digest else { self.error = ChatImportError.empty.localizedDescription; return }
+            await self.extract(digest, existing: existing, notes: notes, topics: topics)
+        }
+    }
+
+    func readReply(brain: BrainModel) {
+        let existing = Set(brain.memories.map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let found = ChatImport.parseReply(reply, existing: existing)
+        error = nil; done = nil
+        if found.isEmpty {
+            error = "No memories found in that reply. Check you pasted the whole reply, including the code block."
+        } else {
+            show(found)
+        }
+    }
+
+    private func extract(_ d: ChatDigest, existing: Set<String>, notes: String, topics: String) async {
+        let engine = ClaudeEngine.shared
+        guard engine.on else {
+            error = "Reading a chat export needs Claude. Choose Claude Code or an API key in Settings, then try again."
+            return
+        }
+        guard engine.left >= 1 else { error = BrainModel.claudeError("daily_limit"); return }
+        let parts = Array(d.parts.prefix(max(1, min(d.parts.count, engine.left))))
+        var raw: [(topic: String, memory: String)] = []
+        let found = d.conversations > 0 ? "Found \(d.conversations) \(d.app) \(d.conversations == 1 ? "chat" : "chats"). " : ""
+        for (i, part) in parts.enumerated() {
+            if Task.isCancelled { return }
+            status = found + "Claude is reading what you wrote" + (parts.count > 1 ? " (part \(i + 1) of \(parts.count))…" : "…")
+            do {
+                raw += try await engine.extractFacts(part, notes: notes, topics: topics)
+            } catch let f as ClaudeFailure {
+                if Task.isCancelled { return }
+                if raw.isEmpty { error = BrainModel.claudeError(f.code); return }
+                break   // keep what earlier parts found
+            } catch { return }
+        }
+        let items = ChatImport.items(raw, existing: existing)
+        if items.isEmpty {
+            error = "Claude didn't find anything lasting about you in that \(d.app == "your file" ? "file" : "export") that your Brain doesn't already know."
+            return
+        }
+        var note = ""
+        if d.used < d.conversations {
+            let since = d.oldestUsed.map { " (back to \($0.formatted(date: .abbreviated, time: .omitted)))" } ?? ""
+            note = "Claude read your newest \(d.used) of \(d.conversations) chats\(since). "
+        }
+        show(items, note: note)
+    }
+
+    private func show(_ found: [ImportItem], note: String = "") {
+        items = found
+        status = nil
+        done = note.isEmpty ? nil : note
+    }
+
+    func stop() {
+        job?.cancel()
+        job = nil
+        working = false
+        status = nil
+    }
+
+    func save(brain: BrainModel) async {
+        let chosen = items.filter { $0.chosen && !$0.secret && !$0.sent }
+        guard !chosen.isEmpty, !importing else { return }
+        importing = true; error = nil; done = nil
+        var saved = 0, dupes = 0, failed = 0
+        for (n, item) in chosen.enumerated() {
+            status = "Importing \(n + 1) of \(chosen.count)…"
+            switch await brain.add(item.memory, category: item.topic) {
+            case .saved:
+                saved += 1
+                if let i = items.firstIndex(where: { $0.id == item.id }) { items[i].sent = true; items[i].chosen = false }
+            case .dupe: dupes += 1
+            case .failed: failed += 1
+            }
+        }
+        status = nil
+        importing = false
+        await brain.finishImport()
+        let extra = [dupes > 0 ? "\(dupes) already there" : nil, failed > 0 ? "\(failed) couldn't be saved" : nil]
+            .compactMap { $0 }.joined(separator: ", ")
+        if saved == 0 {
+            error = failed > 0 ? "Couldn't import those memories. Check your connection and try again."
+                : "Everything you chose is already in your Brain."
+        } else {
+            done = "Imported \(saved) \(saved == 1 ? "memory" : "memories")" + (extra.isEmpty ? "." : " (\(extra)).")
+            items.removeAll { $0.sent }
+        }
+    }
+
+    func reset() {
+        stop()
+        items = []; error = nil; done = nil; reply = ""
+    }
+
+    private func start(_ work: @escaping @MainActor () async -> Void) {
+        job?.cancel()
+        items = []; error = nil; done = nil
+        working = true
+        job = Task { @MainActor in
+            await work()
+            self.working = false
+            if self.items.isEmpty { self.status = nil }
+        }
+    }
+
+    /// What the Brain already knows, so Claude skips it.
+    private static func notes(_ memories: [Memory]) -> String {
+        "<notes>\n" + memories.prefix(1500).map { "- (\($0.category)) \(ChatImport.squash($0.content))" }.joined(separator: "\n") + "\n</notes>"
+    }
+
+    static func topics(_ brain: BrainModel) -> String {
+        let base = ["identity", "preference", "person", "family", "project", "goal", "school", "work", "hobby", "health"]
+        var all: [String] = []
+        for t in brain.topics.map(\.name) + base where !all.contains(t) { all.append(t) }
+        return all.prefix(16).joined(separator: ", ")
+    }
+}
+
+struct ImportView: View {
+    @Environment(BrainModel.self) private var brain
+    @State private var model: ImportModel
+    @MainActor init(model: ImportModel? = nil) { _model = State(initialValue: model ?? ImportModel()) }
+    @State private var choosing = false
+    @State private var dropping = false
+    @State private var copied = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Image(systemName: "square.and.arrow.down.on.square").font(.system(size: 30)).foregroundStyle(Color(hex: "#a597ff"))
+                    Text("Import from Claude or ChatGPT").font(.largeTitle.bold())
+                    Text("Bring in what your other AIs already know about you. You choose what to keep, and nothing is saved until you click Import.")
+                        .foregroundStyle(.secondary)
+                }
+                if model.items.isEmpty { sources } else { results }
+                if let s = model.status {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(s).foregroundStyle(.secondary)
+                        Spacer()
+                        if model.working { Button("Stop") { model.stop() } }
+                    }
+                }
+                if let e = model.error {
+                    Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Color(hex: "#ffb25c"))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let d = model.done {
+                    Label(d, systemImage: "checkmark.circle.fill").foregroundStyle(Color(hex: "#4dff8f"))
+                }
+            }
+            .padding(28)
+            .frame(maxWidth: 760, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .background(SpaceBackground().opacity(0.6).ignoresSafeArea())
+        .navigationTitle("Import")
+        .fileImporter(isPresented: $choosing,
+                      allowedContentTypes: [.zip, .json, .plainText, UTType(filenameExtension: "md") ?? .plainText]) { result in
+            if case .success(let url) = result { model.open(url, brain: brain) }
+        }
+    }
+
+    // MARK: Where the memories come from
+
+    private var sources: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Upload your chat export").font(.title3.bold())
+                VStack(spacing: 10) {
+                    Image(systemName: "doc.zipper").font(.system(size: 30)).foregroundStyle(.secondary)
+                    Text("Drop your ChatGPT or Claude export here").font(.headline)
+                    Text("The .zip as it came, or conversations.json from inside it").font(.callout).foregroundStyle(.secondary)
+                    Button("Choose File…") { choosing = true }
+                        .buttonStyle(.glassProminent).controlSize(.large)
+                        .disabled(model.working)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 26)
+                .background(.white.opacity(dropping ? 0.10 : 0.04), in: .rect(cornerRadius: 18))
+                .overlay(RoundedRectangle(cornerRadius: 18)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                    .foregroundStyle(dropping ? Color(hex: "#a597ff") : .white.opacity(0.2)))
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard let url = urls.first, !model.working else { return false }
+                    model.open(url, brain: brain)
+                    return true
+                } isTargeted: { dropping = $0 }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("To get your export:").font(.callout.weight(.semibold))
+                    Text("ChatGPT: Settings > Data controls > Export data.").font(.callout)
+                    Text("Claude: Settings > Privacy > Export data.").font(.callout)
+                    Text("Each emails you a link to a .zip. It can take a few minutes to arrive.").font(.callout).foregroundStyle(.secondary)
+                }
+                claudeNote
+            }
+            .padding(18)
+            .background(.white.opacity(0.05), in: .rect(cornerRadius: 18))
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Or ask the AI").font(.title3.bold())
+                Text("Faster, and it includes what the AI has saved about you. Copy this prompt into ChatGPT or Claude, then paste its reply below.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button(copied ? "Copied" : "Copy Prompt") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(ChatImport.prompt(topics: brain.topics.map(\.name)), forType: .string)
+                    copied = true
+                }
+                TextEditor(text: $model.reply)
+                    .font(.callout.monospaced())
+                    .scrollContentBackground(.hidden)
+                    .padding(8)
+                    .frame(minHeight: 110, maxHeight: 200)
+                    .background(.black.opacity(0.25), in: .rect(cornerRadius: 10))
+                    .overlay(alignment: .topLeading) {
+                        if model.reply.isEmpty {
+                            Text("Paste the reply here").foregroundStyle(.tertiary).padding(14).allowsHitTesting(false)
+                        }
+                    }
+                HStack {
+                    Spacer()
+                    Button("Find Memories") { model.readReply(brain: brain) }
+                        .disabled(model.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.working)
+                }
+            }
+            .padding(18)
+            .background(.white.opacity(0.05), in: .rect(cornerRadius: 18))
+        }
+    }
+
+    @ViewBuilder private var claudeNote: some View {
+        if ClaudeEngine.shared.on {
+            Label("Brain sends what you wrote in those chats to Claude (\(ClaudeEngine.shared.source == .apiKey ? "with your API key" : "through your Claude Code")) to pick out lasting facts. Your account details in the export are never read.",
+                  systemImage: "lock.shield")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } else {
+            HStack {
+                Label("Reading an export needs Claude. Choose Claude Code or an API key in Settings.", systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(Color(hex: "#ffb25c"))
+                SettingsLink { Text("Open Settings") }.controlSize(.small)
+            }
+        }
+    }
+
+    // MARK: Choosing
+
+    private var results: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Found \(model.items.count) \(model.items.count == 1 ? "memory" : "memories"). Choose what to keep.")
+                    .font(.headline)
+                Spacer()
+                let usable = model.items.filter { !$0.secret }
+                Button(model.chosenCount == usable.count ? "Select None" : "Select All") {
+                    let all = model.chosenCount != usable.count
+                    for i in model.items.indices where !model.items[i].secret { model.items[i].chosen = all }
+                }
+                .disabled(model.importing)
+            }
+            VStack(spacing: 0) {
+                ForEach($model.items) { $item in
+                    HStack(alignment: .top, spacing: 12) {
+                        Toggle("", isOn: $item.chosen).toggleStyle(.checkbox).labelsHidden()
+                            .disabled(item.secret || model.importing)
+                        VStack(alignment: .leading, spacing: 4) {
+                            TopicLabel(category: item.topic)
+                            Text(item.memory).fixedSize(horizontal: false, vertical: true)
+                                .foregroundStyle(item.secret ? .secondary : .primary)
+                            if item.secret {
+                                Text("Looks like a secret, so it won't be imported.").font(.caption).foregroundStyle(Color(hex: "#ffb25c"))
+                            } else if item.dupe {
+                                Text("Already in your Brain.").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 10).padding(.horizontal, 14)
+                    .contentShape(.rect)
+                    .onTapGesture { if !item.secret && !model.importing { item.chosen.toggle() } }
+                    if item.id != model.items.last?.id { Divider().opacity(0.4) }
+                }
+            }
+            .background(.white.opacity(0.05), in: .rect(cornerRadius: 16))
+            HStack {
+                Button("Start Over") { model.reset() }.disabled(model.importing)
+                Spacer()
+                Button(model.chosenCount == 0 ? "Choose at Least One"
+                       : "Import \(model.chosenCount) \(model.chosenCount == 1 ? "Memory" : "Memories")") {
+                    Task { await model.save(brain: brain) }
+                }
+                .buttonStyle(.glassProminent).controlSize(.large)
+                .disabled(model.chosenCount == 0 || model.importing)
+            }
+        }
+    }
+}

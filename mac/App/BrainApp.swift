@@ -53,7 +53,7 @@ struct BrainApp: App {
 }
 
 enum Pane: String, Hashable, CaseIterable {
-    case memories, ask, tidy, todo
+    case memories, ask, tidy, importer, todo
 }
 
 enum SidebarItem: Hashable {
@@ -185,6 +185,7 @@ struct MainView: View {
                     .tag(SidebarItem.pane(.memories))
                 Label("Ask", systemImage: "sparkles").tag(SidebarItem.pane(.ask))
                 Label("Tidy", systemImage: "wand.and.sparkles").tag(SidebarItem.pane(.tidy))
+                Label("Import", systemImage: "square.and.arrow.down").tag(SidebarItem.pane(.importer))
                 Label("To-do", systemImage: "checklist")
                     .badge(model.tasks.count)
                     .tag(SidebarItem.pane(.todo))
@@ -209,6 +210,7 @@ struct MainView: View {
             case .memories: MemoriesPane()
             case .ask: AskPane()
             case .tidy: TidyView()
+            case .importer: ImportView()
             case .todo: TodoView()
             }
         }
@@ -250,6 +252,7 @@ struct SettingsView: View {
                     Text("Removes this Mac's key from your Brain. The widget stops updating until you sign in again.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                SwiftUI.Section("Claude for importing chat exports") { ClaudeChoice() }
             }
             Text("Add the widget: right-click the desktop, choose Edit Widgets, and search for Brain.")
                 .font(.callout).foregroundStyle(.secondary)

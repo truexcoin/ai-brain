@@ -11,6 +11,9 @@ enum Brain {
     /// points the app and the widget at a local demo server for testing.
     /// The dashboard's address: the one typed at sign-in, else the one built in (BRAIN_SERVER).
     static var server: URL {
+        #if DEBUG
+        if let s = ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"], let u = URL(string: s) { return u }
+        #endif
         if let s = UserDefaults(suiteName: group)?.string(forKey: "server"), let u = URL(string: s), u.host() != nil {
             #if DEBUG
             return u

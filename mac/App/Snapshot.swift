@@ -70,8 +70,38 @@ enum Snapshot {
         NSApp.terminate(nil)
     }
 
+    /// BRAIN_TEST_IMPORT=<file>:<file>… with BRAIN_TEST_SERVER=<a demo server>: imports each file into
+    /// the demo Brain and prints what happened. Never point it at a real Brain.
+    static func runImport(_ brain: BrainModel, files: [String]) async {
+        func say(_ s: String) { print("IMPORT \(s)"); fflush(stdout) }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        await brain.load()
+        say("demo memories \(brain.memories.count)")
+        let model = ImportModel()
+        window(ImportView(model: model).environment(brain), 900, 1000, dir.appending(path: "import-start.png"))
+        for (n, f) in files.enumerated() {
+            let t = Date()
+            model.reset()
+            model.open(URL(filePath: f), brain: brain)
+            try? await Task.sleep(for: .milliseconds(200))
+            while model.working { try? await Task.sleep(for: .milliseconds(300)) }
+            say("\((f as NSString).lastPathComponent): items \(model.items.count) secret \(model.items.filter(\.secret).count) dupe \(model.items.filter(\.dupe).count) chosen \(model.chosenCount) note \(model.done ?? "-") error \(model.error ?? "none") \(Int(Date().timeIntervalSince(t)))s")
+            for i in model.items { say("   [\(i.topic)] \(i.memory)\(i.secret ? " (secret)" : "")\(i.dupe ? " (dupe)" : "")") }
+            if n == 0 { window(ImportView(model: model).environment(brain), 900, 1000, dir.appending(path: "import-results.png")) }
+            let before = brain.memories.count
+            await model.save(brain: brain)
+            say("   saved: \(model.done ?? model.error ?? "?") memories \(before) -> \(brain.memories.count)")
+        }
+        say("SNAPSHOTS \(dir.path)")
+        NSApp.terminate(nil)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
         if localTest { return await runLocal(model, brain) }
+        if let f = ProcessInfo.processInfo.environment["BRAIN_TEST_IMPORT"], ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
+            return await runImport(brain, files: f.split(separator: ":").map(String.init))
+        }
         await model.refresh()
         await brain.load()
         await model.suggest()

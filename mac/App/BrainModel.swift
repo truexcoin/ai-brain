@@ -249,6 +249,26 @@ final class BrainModel {
         await load()
     }
 
+    enum Saved { case saved(Int), dupe, failed }
+
+    /// For imports: saves one memory without reloading; call `load()` once at the end.
+    func add(_ content: String, category: String) async -> Saved {
+        struct R: Decodable { var id: Int }
+        do {
+            let r = try await api.decode(R.self, "POST", "api/memories", body: ["content": content, "category": category])
+            return .saved(r.id)
+        } catch BrainError.server("duplicate") {
+            return .dupe
+        } catch {
+            return .failed
+        }
+    }
+
+    func finishImport() async {
+        await load()
+        bridge.reload()
+    }
+
     func remember(_ content: String, category: String) async throws -> Int {
         struct R: Decodable { var id: Int }
         let r = try await api.decode(R.self, "POST", "api/memories",

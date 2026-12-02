@@ -22,6 +22,11 @@ It works two ways, chosen on the first screen:
   see it on the map.
 - **Tidy**: Claude suggests merges, clearer wording and better topics. Nothing changes until you
   click Apply.
+- **Import**: drop the data export from ChatGPT or Claude (the .zip they email you) and Claude picks
+  out lasting facts about you from what you wrote, or paste another AI's reply to the import prompt.
+  You tick what to keep; nothing is saved until you click Import. Only your own messages (and any
+  saved memories or custom instructions in the export) are read, newest first, using at most 3 of
+  the day's Claude requests. Account details in the export are never unpacked.
 - **To-do**: a to-do list stored in the Brain. Claude and ChatGPT can add, finish and change tasks in
   any chat (connector tools `add_task`, `list_tasks`, `complete_task`, `update_task`,
   `delete_task`), and the app picks them up within 30 seconds. Type dates into a task
