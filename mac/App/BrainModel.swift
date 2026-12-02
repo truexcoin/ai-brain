@@ -271,8 +271,11 @@ final class BrainModel {
 
     func remember(_ content: String, category: String) async throws -> Int {
         struct R: Decodable { var id: Int }
-        let r = try await api.decode(R.self, "POST", "api/memories",
-                                     body: ["content": content, "category": category.isEmpty ? nil : category])
+        // With no topic, leave it out (the Brain files it under "general"); sending null is refused.
+        let topic = category.trimmingCharacters(in: .whitespaces)
+        var body: [String: Any?] = ["content": content]
+        if !topic.isEmpty { body["category"] = topic }
+        let r = try await api.decode(R.self, "POST", "api/memories", body: body)
         await load()
         bridge.reload()
         selected = r.id
