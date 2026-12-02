@@ -27,6 +27,10 @@ It works two ways, chosen on the first screen:
   You tick what to keep; nothing is saved until you click Import. Only your own messages (and any
   saved memories or custom instructions in the export) are read, newest first, using at most 3 of
   the day's Claude requests. Account details in the export are never unpacked.
+  With "Also read the web pages you linked" on, it also opens up to 40 of the newest links from your
+  own messages (never the AI's replies) and keeps facts about you from them. Those pages are opened
+  without cookies or logins, never on this Mac or your local network (checked again on every
+  redirect), and links carrying a token, key or password are skipped.
 - **To-do**: a to-do list stored in the Brain. Claude and ChatGPT can add, finish and change tasks in
   any chat (connector tools `add_task`, `list_tasks`, `complete_task`, `update_task`,
   `delete_task`), and the app picks them up within 30 seconds. Type dates into a task

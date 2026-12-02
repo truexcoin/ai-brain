@@ -12,6 +12,9 @@ final class ImportModel {
     var importing = false
     var done: String?
     var reply = ""
+    var readLinks: Bool = UserDefaults.standard.object(forKey: "importLinks") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(readLinks, forKey: "importLinks") }
+    }
     private var job: Task<Void, Never>?
 
     var chosenCount: Int { items.filter { $0.chosen && !$0.secret }.count }
@@ -66,7 +69,17 @@ final class ImportModel {
                 break   // keep what earlier parts found
             } catch { return }
         }
-        let items = ChatImport.items(raw, existing: existing)
+        var items = ChatImport.items(raw, existing: existing)
+        let known = existing.union(items.map { $0.memory.lowercased() })
+        var linkNote = ""
+        if readLinks, !d.links.isEmpty, !Task.isCancelled {
+            // The page step also sees the facts just found, so it uses the same name and doesn't repeat them.
+            let more = items.isEmpty ? "" : "\n<just_found>\n" + items.map { "- " + $0.memory }.joined(separator: "\n") + "\n</just_found>"
+            let (found, note) = await readPages(d.links, existing: known, notes: notes + more, topics: topics)
+            items += found
+            linkNote = note
+        }
+        if Task.isCancelled { return }
         if items.isEmpty {
             error = "Claude didn't find anything lasting about you in that \(d.app == "your file" ? "file" : "export") that your Brain doesn't already know."
             return
@@ -76,7 +89,33 @@ final class ImportModel {
             let since = d.oldestUsed.map { " (back to \($0.formatted(date: .abbreviated, time: .omitted)))" } ?? ""
             note = "Claude read your newest \(d.used) of \(d.conversations) chats\(since). "
         }
-        show(items, note: note)
+        show(items, note: note + linkNote)
+    }
+
+    /// Opens the links found in the user's messages and asks Claude for facts about the user in them.
+    private func readPages(_ links: [URL], existing: Set<String>, notes: String, topics: String) async -> ([ImportItem], String) {
+        let engine = ClaudeEngine.shared
+        guard engine.left >= 1 else { return ([], "Linked pages weren't read: today's Claude requests are used up. ") }
+        status = "Opening the \(links.count) \(links.count == 1 ? "page" : "pages") you linked…"
+        let total = links.count
+        let pages = await LinkReader.read(links) { n in
+            await MainActor.run { self.status = "Opening the pages you linked (\(n) of \(total))…" }
+        }
+        if Task.isCancelled || pages.isEmpty { return ([], pages.isEmpty ? "None of the linked pages could be read. " : "") }
+        var text = "", used: [LinkedPage] = []
+        for p in pages {
+            let block = "<page n=\"\(used.count + 1)\" url=\"\(p.url.absoluteString.prefix(300))\">\n\(p.title)\n\(p.text)\n</page>\n\n"
+            if text.count + block.count > ChatImport.partSize { break }
+            text += block
+            used.append(p)
+        }
+        status = "Claude is reading \(used.count) linked \(used.count == 1 ? "page" : "pages")…"
+        guard let found = try? await engine.extractFromPages(text, notes: notes, topics: topics) else {
+            return ([], "Claude couldn't read the linked pages this time. ")
+        }
+        let raw = found.map { (topic: $0.topic, memory: $0.memory) }
+        let from = found.map { f in (1...used.count).contains(f.page) ? used[f.page - 1].url.host() : nil }
+        return (ChatImport.items(raw, existing: existing, from: from), "Read \(used.count) of \(links.count) linked pages. ")
     }
 
     private func show(_ found: [ImportItem], note: String = "") {
@@ -227,6 +266,15 @@ struct ImportView: View {
                     Text("Claude: Settings > Privacy > Export data.").font(.callout)
                     Text("Each emails you a link to a .zip. It can take a few minutes to arrive.").font(.callout).foregroundStyle(.secondary)
                 }
+                Toggle(isOn: $model.readLinks) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Also read the web pages you linked in your chats")
+                        Text("Brain opens up to \(LinkReader.maxLinks) of the newest links from your own messages, without your logins, and skips anything on your home network or with a password or token in it. Those sites see a visit from this Mac.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.checkbox)
+                .disabled(model.working)
                 claudeNote
             }
             .padding(18)
@@ -301,6 +349,9 @@ struct ImportView: View {
                             TopicLabel(category: item.topic)
                             Text(item.memory).fixedSize(horizontal: false, vertical: true)
                                 .foregroundStyle(item.secret ? .secondary : .primary)
+                            if let host = item.from {
+                                Label("From a page you linked: \(host)", systemImage: "link").font(.caption).foregroundStyle(.secondary)
+                            }
                             if item.secret {
                                 Text("Looks like a secret, so it won't be imported.").font(.caption).foregroundStyle(Color(hex: "#ffb25c"))
                             } else if item.dupe {

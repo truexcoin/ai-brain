@@ -15,6 +15,7 @@ struct ImportItem: Identifiable, Hashable {
     var dupe = false
     var chosen = true
     var sent = false
+    var from: String?               // the site a fact came from, for facts read from linked pages
 }
 
 /// What was found in an export, before Claude reads it.
@@ -24,6 +25,7 @@ struct ChatDigest: Sendable {
     var used = 0
     var oldestUsed: Date?
     var parts: [String] = []        // each one Claude request
+    var links: [URL] = []           // web links in the user's own messages, newest first
 }
 
 enum ChatImportError: LocalizedError {
@@ -59,7 +61,8 @@ enum ChatImport {
         // Plain notes (a copied memory page, say): let Claude read them as they are.
         let squashed = squash(text)
         guard squashed.count >= 20 else { throw ChatImportError.empty }
-        return (nil, ChatDigest(app: "your file", parts: [String(squashed.prefix(partSize))]))
+        return (nil, ChatDigest(app: "your file", parts: [String(squashed.prefix(partSize))],
+                                links: LinkReader.pick(LinkReader.links(in: text))))
     }
 
     private static func readZip(_ zip: URL) throws -> ChatDigest {
@@ -166,7 +169,9 @@ enum ChatImport {
             first += "<custom_instructions>\n" + String(custom.prefix(4000)) + "\n</custom_instructions>\n\n"
         }
         current = first
-        for chat in chats.sorted(by: { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }) {
+        let newestFirst = chats.sorted(by: { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) })
+        result.links = LinkReader.pick(newestFirst.flatMap { chat in chat.said.reversed().flatMap(LinkReader.links(in:)) })
+        for chat in newestFirst {
             var block = "## " + squash(chat.title).prefix(120) + (chat.date.map { " (" + day.string(from: $0) + ")" } ?? "") + "\n"
             for m in chat.said {
                 let t = squash(m)
@@ -205,13 +210,14 @@ enum ChatImport {
     }
 
     /// Turns raw facts into choosable items: cleaned, de-duplicated, secrets and known ones marked.
-    static func items(_ raw: [(topic: String, memory: String)], existing: Set<String>) -> [ImportItem] {
+    static func items(_ raw: [(topic: String, memory: String)], existing: Set<String>, from: [String?] = []) -> [ImportItem] {
         var seen = Set<String>(), out: [ImportItem] = []
-        for (topic, memory) in raw {
+        for (n, (topic, memory)) in raw.enumerated() {
             let m = squash(memory)
             guard (4...2000).contains(m.count), seen.insert(m.lowercased()).inserted else { continue }
             let isSecret = looksSecret(m), dupe = existing.contains(m.lowercased())
-            out.append(ImportItem(topic: cleanTopic(topic), memory: m, secret: isSecret, dupe: dupe, chosen: !isSecret && !dupe))
+            out.append(ImportItem(topic: cleanTopic(topic), memory: m, secret: isSecret, dupe: dupe, chosen: !isSecret && !dupe,
+                                  from: n < from.count ? from[n] : nil))
             if out.count == 150 { break }
         }
         return out

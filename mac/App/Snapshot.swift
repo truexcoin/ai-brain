@@ -78,6 +78,11 @@ enum Snapshot {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         await brain.load()
         say("demo memories \(brain.memories.count)")
+        let probe = ["http://localhost:4799/api/memories", "http://127.0.0.1/", "http://192.168.1.1/", "http://10.0.0.1/x",
+                     "http://[::1]/", "http://169.254.169.254/latest/meta-data", "https://router.local/", "https://example.com/reset?token=abc",
+                     "https://user:pw@example.com/", "https://example.com:8443/", "https://example.com/", "https://www.wikipedia.org/"]
+        for u in probe { say("link \(u) -> \(LinkReader.allowedShape(URL(string: u)!) ? "allowed" : "refused")") }
+        say("resolves public: example.com \(LinkReader.resolvesPublic("example.com")) localhost \(LinkReader.resolvesPublic("localhost"))")
         let model = ImportModel()
         window(ImportView(model: model).environment(brain), 900, 1000, dir.appending(path: "import-start.png"))
         for (n, f) in files.enumerated() {
