@@ -1,0 +1,214 @@
+// "This Mac" mode: the app is the Brain's server. It answers the same requests the dashboard website
+// does: memories, search and to-dos go straight to the connector on Supabase (with the dashboard's own
+// key, from the Keychain), Ask, Tidy and Suggest Tasks go to Claude, and the widget data is built here.
+// The 3D map is the website's own page, served from inside the app.
+import Foundation
+import WebKit
+
+final class LocalBrain: Sendable {
+    static let shared = LocalBrain()
+
+    /// The connector address up to the key, without /mcp.
+    var base: URL? {
+        guard let s = Keychain.get("connector-dashboard"), s.hasPrefix("https://"), s.hasSuffix("/mcp") else { return nil }
+        return URL(string: String(s.dropLast(4)))
+    }
+
+    // MARK: Requests
+
+    func handle(_ method: String, _ path: String, _ body: Data?) async throws -> Data {
+        let route = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+        let lower = route.lowercased()
+        guard !lower.contains(".."), !lower.contains("%2f"), !lower.contains("%2e"), !lower.contains("//") else {
+            throw BrainError.server("not found")
+        }
+        switch (method, route) {
+        case ("GET", "api/session"):
+            let c = ClaudeEngine.shared
+            return try json(["authed": true, "passwordRequired": false,
+                             "claude": ["on": c.on, "left": max(0, c.left), "demo": false]])
+        case ("GET", "api/widget"):
+            return try json(try await widget())
+        case ("POST", "api/tasks/suggest"):
+            let memories = try await memoriesList()
+            let open = try await fetchJSON("GET", "api/tasks?show=open")["tasks"] as? [[String: Any]] ?? []
+            do {
+                let found = try await ClaudeEngine.shared.suggestTasks(memories: memories, tasks: open)
+                return try json(["suggestions": found, "left": ClaudeEngine.shared.left])
+            } catch let f as ClaudeFailure { throw Self.brainError(f.code) }
+        default:
+            guard route.hasPrefix("api/memories") || route.hasPrefix("api/search") || route.hasPrefix("api/tasks") else {
+                throw BrainError.server("not found")
+            }
+            return try await forward(method, path, body)
+        }
+    }
+
+    /// Ask and Tidy, as the same server-sent events the website sends.
+    func stream(_ path: String, body: [String: Any], onEvent: @escaping @Sendable ([String: Any]) async -> Void) async throws {
+        let memories: [[String: Any]]
+        do { memories = try await memoriesList() } catch { await onEvent(["t": "error", "code": "unreachable"]); return }
+        let engine = ClaudeEngine.shared
+        do {
+            if path.hasSuffix("ask") {
+                let question = (body["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard (1...600).contains(question.count) else { throw ClaudeFailure(code: "invalid") }
+                let history = (body["history"] as? [[String: Any]] ?? []).suffix(4).compactMap { h -> (q: String, a: String)? in
+                    guard let q = h["q"] as? String, let a = h["a"] as? String else { return nil }
+                    return (String(q.prefix(600)), String(a.prefix(2000)))
+                }
+                await onEvent(["t": "start", "left": max(0, engine.left - 1)])
+                try await engine.ask(question, history: Array(history), memories: memories, onEvent: onEvent)
+            } else {
+                await onEvent(["t": "start", "left": max(0, engine.left - 1)])
+                let found = try await engine.tidy(memories: memories)
+                await onEvent(["t": "result", "suggestions": found])
+            }
+            await onEvent(["t": "done"])
+        } catch let f as ClaudeFailure {
+            await onEvent(["t": "error", "code": f.code])
+        }
+    }
+
+    static func brainError(_ code: String) -> BrainError {
+        switch code {
+        case "daily_limit": .dailyLimit
+        case "claude_off": .claudeOff
+        default: .server(code)
+        }
+    }
+
+    // MARK: The connector
+
+    private func forward(_ method: String, _ path: String, _ body: Data?) async throws -> Data {
+        guard let base else { throw BrainError.signedOut }
+        let parts = path.split(separator: "?", maxSplits: 1).map(String.init)
+        var url = base.appending(path: parts[0])
+        if parts.count == 2, var c = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            c.percentEncodedQuery = parts[1]
+            url = c.url ?? url
+        }
+        var req = URLRequest(url: url, timeoutInterval: 60)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body, ["POST", "PATCH"].contains(method) {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
+        let data: Data, response: URLResponse
+        do { (data, response) = try await URLSession.shared.data(for: req) } catch { throw BrainError.offline }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if (200..<300).contains(status) { return data }
+        if status == 401 || status == 403 { throw BrainError.server("connector_refused") }
+        let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String ?? "error \(status)"
+        throw BrainError.server(code)
+    }
+
+    private func fetchJSON(_ method: String, _ path: String) async throws -> [String: Any] {
+        (try JSONSerialization.jsonObject(with: try await forward(method, path, nil)) as? [String: Any]) ?? [:]
+    }
+
+    private func memoriesList() async throws -> [[String: Any]] {
+        let rows = try await fetchJSON("GET", "api/memories")["memories"] as? [[String: Any]] ?? []
+        return rows.filter { $0["id"] is Int && $0["content"] is String }
+    }
+
+    private func json(_ v: Any) throws -> Data { try JSONSerialization.data(withJSONObject: v) }
+
+    /// What the desktop widget may show: counts, dots and open task titles. No memory text.
+    private func widget() async throws -> [String: Any] {
+        async let mapData = fetchJSON("GET", "api/memories")
+        async let taskData = fetchJSON("GET", "api/tasks?show=open")
+        let (map, taskList) = try await (mapData, taskData)
+        let memories = map["memories"] as? [[String: Any]] ?? []
+        let links = map["links"] as? [[Any]] ?? []
+        let tasks = (taskList["tasks"] as? [[String: Any]] ?? []).filter { ($0["done"] as? Bool) != true }
+        var index: [Int: Int] = [:]
+        for (i, m) in memories.enumerated() { if let id = m["id"] as? Int { index[id] = i } }
+        var counts: [String: Int] = [:]
+        for m in memories { counts[m["category"] as? String ?? "general", default: 0] += 1 }
+        let iso = ISO8601DateFormatter(), isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let today = Calendar.current.startOfDay(for: .now)
+        let newToday = memories.filter { m in
+            guard let s = m["created_at"] as? String, let d = isoFrac.date(from: s) ?? iso.date(from: s) else { return false }
+            return Calendar.current.startOfDay(for: d) == today
+        }.count
+        func num(_ v: Any?) -> Double { (v as? Double) ?? Double(v as? Int ?? 0) }
+        return [
+            "count": memories.count, "newToday": newToday,
+            "topics": counts.sorted { $0.value > $1.value }.map { ["name": $0.key, "count": $0.value, "color": TopicColor.hex($0.key)] },
+            "dots": memories.map { m in [(num(m["x"]) * 1000).rounded() / 1000, (num(m["y"]) * 1000).rounded() / 1000,
+                                         TopicColor.hex(m["category"] as? String ?? "general")] as [Any] },
+            "links": links.compactMap { l -> [Int]? in
+                guard l.count >= 2, let a = l[0] as? Int, let b = l[1] as? Int, let ia = index[a], let ib = index[b] else { return nil }
+                return [ia, ib]
+            },
+            "openTasks": tasks.count,
+            "tasks": tasks.prefix(8).map { t in ["id": t["id"] ?? 0, "title": t["title"] ?? "", "due": t["due"] ?? NSNull(),
+                                                 "priority": t["priority"] ?? 0] },
+            "at": iso.string(from: .now),
+        ]
+    }
+}
+
+// MARK: - The map page, served from inside the app
+
+/// Answers brainlocal://brain/… with the website's files (bundled as web/) and /api/… with LocalBrain.
+final class LocalWebScheme: NSObject, WKURLSchemeHandler {
+    static let scheme = "brainlocal"
+    static let home = URL(string: "brainlocal://brain/?embed")!
+    private var live = Set<ObjectIdentifier>()
+
+    func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
+        guard let url = task.request.url else { return }
+        let id = ObjectIdentifier(task)
+        live.insert(id)
+        if url.path.hasPrefix("/api/") {
+            guard Brain.isLocal else {
+                reply(task, id: id, url: url, status: 404, type: "application/json", data: Data(#"{"error":"not_found"}"#.utf8))
+                return
+            }
+            let path = String(url.path(percentEncoded: true).dropFirst()) + (url.query(percentEncoded: true).map { "?" + $0 } ?? "")
+            let method = task.request.httpMethod ?? "GET"
+            let body = task.request.httpBody
+            Task { @MainActor in
+                let status: Int, data: Data
+                do { data = try await LocalBrain.shared.handle(method, path, body); status = 200 }
+                catch BrainError.signedOut { data = Data(#"{"error":"signed_out"}"#.utf8); status = 401 }
+                catch BrainError.server(let code) where code == "not found" { data = Data(#"{"error":"not_found"}"#.utf8); status = 404 }
+                catch { data = Data(#"{"error":"failed"}"#.utf8); status = 502 }
+                self.reply(task, id: id, url: url, status: status, type: "application/json", data: data)
+            }
+            return
+        }
+        var rel = url.path.isEmpty || url.path == "/" ? "index.html" : String(url.path.dropFirst())
+        if rel.contains("..") { rel = "index.html" }
+        guard let root = Bundle.main.resourceURL?.appending(path: "web"),
+              let data = try? Data(contentsOf: root.appending(path: rel)) else {
+            reply(task, id: id, url: url, status: 404, type: "text/plain", data: Data())
+            return
+        }
+        let types = ["html": "text/html", "js": "text/javascript", "css": "text/css", "svg": "image/svg+xml",
+                     "png": "image/png", "json": "application/json", "woff2": "font/woff2"]
+        reply(task, id: id, url: url, status: 200, type: types[(rel as NSString).pathExtension] ?? "application/octet-stream", data: data)
+    }
+
+    func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
+        live.remove(ObjectIdentifier(task))
+    }
+
+    private func reply(_ task: any WKURLSchemeTask, id: ObjectIdentifier, url: URL, status: Int, type: String, data: Data) {
+        guard live.remove(id) != nil else { return }   // the page stopped waiting
+        // The same policy the dashboard server sends: memory text is written by AIs, so the page may
+        // load and talk to nothing but itself.
+        let csp = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+            + "font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        let headers = ["Content-Type": type + (type.hasPrefix("text/") ? "; charset=utf-8" : ""),
+                       "Content-Length": "\(data.count)", "Cache-Control": "no-store",
+                       "Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff"]
+        task.didReceive(HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!)
+        task.didReceive(data)
+        task.didFinish()
+    }
+}

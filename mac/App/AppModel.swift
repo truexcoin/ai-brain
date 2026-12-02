@@ -7,7 +7,7 @@ import WidgetKit
 
 @Observable @MainActor
 final class AppModel {
-    var connected = Keychain.token != nil
+    var connected = Brain.isLocal ? Keychain.get("connector-dashboard") != nil : Keychain.token != nil
     var tasks: [BrainTask] = []
     var done: [BrainTask] = []
     var loaded = false
@@ -27,11 +27,48 @@ final class AppModel {
 
     init() {
         if connected { start() }
+        watchTicks()
+    }
+
+    /// The setup screens finished: this Mac now runs the Brain itself.
+    func finishLocalSetup() {
+        Brain.isLocal = true
+        connected = true
+        start()
+    }
+
+    /// The widget can't reach the Brain on its own in "this Mac" mode; it saves ticks and pings the app.
+    private var applyingTicks = false
+    private static weak var current: AppModel?
+    private static var watching = false
+
+    private func watchTicks() {
+        Self.current = self
+        guard !Self.watching else { return }
+        Self.watching = true
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), nil,
+            { _, _, _, _, _ in Task { @MainActor in await AppModel.current?.applyTicks() } },
+            Brain.ticksNotice as CFString, nil, .deliverImmediately)
+    }
+
+    func applyTicks() async {
+        guard Brain.isLocal, connected else { return }
+        let ids = Shared.pendingTicks
+        guard !ids.isEmpty else { return }
+        var sent = Set<Int>()
+        for id in ids {
+            do { try await api.setDone(id, true); sent.insert(id) } catch BrainError.server(_) { sent.insert(id) } catch {}
+        }
+        // Re-read: the widget may have added a tick meanwhile. Keep anything not sent (offline) for next time.
+        Shared.pendingTicks = Shared.pendingTicks.filter { !sent.contains($0) }
+        if sent.isEmpty { return }
+        await refresh()
     }
 
     // MARK: Connecting
 
     func signIn(password: String) async throws {
+        Brain.isLocal = false
         let name = Host.current().localizedName ?? "Mac"
         let pair = try await BrainAPI(token: "").decode([String: String].self, "POST", "api/app/pair",
                                                          body: ["password": password, "name": name])
@@ -43,7 +80,13 @@ final class AppModel {
     }
 
     func signOut() async {
-        _ = try? await api.request("POST", "api/app/unpair")
+        if Brain.isLocal {
+            // Forget this Mac's copies of the connector addresses. The Brain itself is untouched.
+            for k in ["claude", "chatgpt", "dashboard"] { Keychain.set("connector-\(k)", nil) }
+            Brain.isLocal = false
+        } else {
+            _ = try? await api.request("POST", "api/app/unpair")
+        }
         await MapBridge.forgetCookies()
         Keychain.token = nil
         Shared.widgetToken = nil
@@ -66,6 +109,7 @@ final class AppModel {
 
     /// A session cookie for the built-in dashboard view, so it opens already signed in.
     func webSession() async -> HTTPCookie? {
+        if Brain.isLocal { return nil }
         guard let r = try? await api.decode(WebSession.self, "POST", "api/app/session") else { return nil }
         var props: [HTTPCookiePropertyKey: Any] = [
             .name: r.cookie, .value: r.value, .path: "/", .domain: Brain.server.host() ?? "",
@@ -81,6 +125,11 @@ final class AppModel {
     // MARK: Tasks
 
     func refresh() async {
+        if Brain.isLocal, !Shared.pendingTicks.isEmpty, !applyingTicks {
+            applyingTicks = true
+            defer { applyingTicks = false }
+            await applyTicks()
+        }
         let started = changes
         do {
             async let open = api.decode(TaskList.self, "GET", "api/tasks?show=open")
@@ -92,7 +141,7 @@ final class AppModel {
             loaded = true
             error = nil
             await refreshWidget()
-        } catch BrainError.signedOut {
+        } catch BrainError.signedOut where !Brain.isLocal {
             await signOut()
             error = BrainError.signedOut.errorDescription
         } catch {

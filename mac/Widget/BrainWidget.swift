@@ -32,6 +32,10 @@ struct Provider: TimelineProvider {
     }
 
     static func load() async -> BrainEntry {
+        if Brain.isLocal {   // the app keeps the snapshot up to date
+            guard let snap = Shared.snapshot else { return BrainEntry(date: .now, data: .placeholder, connected: false) }
+            return BrainEntry(date: .now, data: snap, connected: true)
+        }
         guard let token = Shared.widgetToken else {
             return BrainEntry(date: .now, data: .placeholder, connected: false)
         }

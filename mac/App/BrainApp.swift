@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 import WebKit
 
@@ -5,6 +6,13 @@ import WebKit
 struct BrainApp: App {
     @State private var model = AppModel()
     @State private var brain = BrainModel()
+
+    init() {
+        // "This Mac" mode: every request the app makes is answered inside the app.
+        BrainAPI.local = { method, path, body in try await LocalBrain.shared.handle(method, path, body) }
+        signal(SIGPIPE, SIG_IGN)       // a Claude Code that exits early must not take the app with it
+        ClaudeEngine.warmUp()
+    }
 
     var body: some Scene {
         WindowGroup("Brain", id: "main") {
@@ -45,7 +53,7 @@ struct BrainApp: App {
 }
 
 enum Pane: String, Hashable, CaseIterable {
-    case memories, ask, todo
+    case memories, ask, tidy, todo
 }
 
 enum SidebarItem: Hashable {
@@ -59,7 +67,7 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if model.connected { MainView() } else { SignInView() }
+            if model.connected { MainView() } else { WelcomeView() }
         }
         .tint(Color(hex: "#a597ff"))
         .onChange(of: model.connected, initial: true) { _, on in
@@ -78,6 +86,7 @@ struct RootView: View {
 // MARK: - Sign in
 
 struct SignInView: View {
+    var back: (() -> Void)? = nil
     @Environment(AppModel.self) private var model
     @State private var password = ""
     @State private var busy = false
@@ -88,6 +97,10 @@ struct SignInView: View {
         ZStack {
             SpaceBackground().ignoresSafeArea()
             VStack(spacing: 18) {
+                if let back {
+                    Button(action: back) { Label("Back", systemImage: "chevron.left") }
+                        .buttonStyle(.borderless).frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Image(systemName: "brain.head.profile")
                     .font(.system(size: 44, weight: .light))
                     .foregroundStyle(.white, Color(hex: "#a597ff"))
@@ -163,6 +176,7 @@ struct MainView: View {
                     .badge(brain.memories.count)
                     .tag(SidebarItem.pane(.memories))
                 Label("Ask", systemImage: "sparkles").tag(SidebarItem.pane(.ask))
+                Label("Tidy", systemImage: "wand.and.sparkles").tag(SidebarItem.pane(.tidy))
                 Label("To-do", systemImage: "checklist")
                     .badge(model.tasks.count)
                     .tag(SidebarItem.pane(.todo))
@@ -186,6 +200,7 @@ struct MainView: View {
             switch model.pane {
             case .memories: MemoriesPane()
             case .ask: AskPane()
+            case .tidy: TidyView()
             case .todo: TodoView()
             }
         }
@@ -196,24 +211,42 @@ struct MainView: View {
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @State private var atLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
         Form {
-            LabeledContent("Brain") { Text(Brain.server.host() ?? "").foregroundStyle(.secondary) }
-            LabeledContent("This Mac") {
-                Text(model.connected ? "Connected" : "Not connected").foregroundStyle(.secondary)
+            if Brain.isLocal && model.connected {
+                SwiftUI.Section("Your Brain") {
+                    LabeledContent("Runs on") { Text("This Mac and your Supabase project").foregroundStyle(.secondary) }
+                    ConnectorAddresses()
+                }
+                SwiftUI.Section("Claude for Ask, Tidy and Suggest Tasks") { ClaudeChoice() }
+                SwiftUI.Section {
+                    Toggle("Open Brain when you log in", isOn: $atLogin)
+                        .onChange(of: atLogin) { _, on in
+                            if on { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
+                        }
+                    Text("Keeps the widget and menu bar up to date. On this Mac, Brain is the server.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Disconnect This Mac", role: .destructive) { Task { await model.signOut() } }
+                    Text("Forgets the connector addresses on this Mac. Your memories and connectors keep working; copy the addresses first if you need them.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                LabeledContent("Brain") { Text(Brain.server.host() ?? "").foregroundStyle(.secondary) }
+                LabeledContent("This Mac") {
+                    Text(model.connected ? "Connected" : "Not connected").foregroundStyle(.secondary)
+                }
+                if model.connected {
+                    Button("Disconnect This Mac", role: .destructive) { Task { await model.signOut() } }
+                    Text("Removes this Mac's key from your Brain. The widget stops updating until you sign in again.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
-            if model.connected {
-                Button("Disconnect This Mac", role: .destructive) { Task { await model.signOut() } }
-                Text("Removes this Mac's key from your Brain. The widget stops updating until you sign in again.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Divider()
             Text("Add the widget: right-click the desktop, choose Edit Widgets, and search for Brain.")
                 .font(.callout).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
-        .frame(width: 440)
-        .padding(.vertical, 8)
+        .frame(width: 520)
     }
 }

@@ -2,10 +2,22 @@
 
 A native Mac app and desktop widget for your Brain. Needs macOS 26 and Xcode 26 or later.
 
+It works two ways, chosen on the first screen:
+
+- **On this Mac (no server).** Set Up a New Brain does everything `setup.sh` does from inside the
+  app: paste a [Supabase access token](https://supabase.com/dashboard/account/tokens) and it makes
+  the project, database, connector and keys, then shows the addresses for Claude and ChatGPT with
+  Copy buttons (and can connect Claude Code). The token is used once and never saved. Use a Brain I
+  Already Have takes a connector address from `my-connectors.txt` instead. From then on the app is
+  the server: it talks to your connector directly and shows the map from its own copy of `web/`.
+- **Through your dashboard website.** Sign in with the dashboard password, as before.
+
 - **Memories**: the 3D map beside a native memory list. Search by meaning, filter by topic, then
   Remember, Edit or Forget. Clicking a neuron opens its memory; picking a memory flies the map to it.
 - **Ask**: chat with Claude about yourself. Answers stream in and cite memories (`#12`); click one to
   see it on the map.
+- **Tidy**: Claude suggests merges, clearer wording and better topics. Nothing changes until you
+  click Apply.
 - **To-do**: a to-do list stored in the Brain. Claude and ChatGPT can add, finish and change tasks in
   any chat (connector tools `add_task`, `list_tasks`, `complete_task`, `update_task`,
   `delete_task`), and the app picks them up within 30 seconds. Type dates into a task
@@ -22,7 +34,8 @@ A native Mac app and desktop widget for your Brain. Needs macOS 26 and Xcode 26 
    - `DEVELOPMENT_TEAM`: your Apple team ID (Xcode > Settings > Accounts; a free account works for
      running on your own Mac).
    - `BRAIN_BUNDLE_ID`: any reverse-domain name, such as `com.yourname.brain`.
-   - `BRAIN_SERVER`: your dashboard's https address. The app only ever talks to this address.
+   - `BRAIN_SERVER`: your dashboard's https address, if you have one. Only "Connect to My Brain
+     Website" uses it; leave it as it is otherwise.
 3. Build and install:
 
 ```sh
@@ -33,12 +46,29 @@ ditto build/Build/Products/Release/Brain.app /Applications/Brain.app
 open /Applications/Brain.app
 ```
 
-Or open `Brain.xcodeproj` in Xcode and press Run. Then sign in with your dashboard password and add
-the widget from the desktop (right-click > Edit Widgets).
+Or open `Brain.xcodeproj` in Xcode and press Run. The build copies `web/`, `supabase/schema.sql`
+and the connector into the app. Then add the widget from the desktop (right-click > Edit Widgets).
+
+## Claude on this Mac
+
+Ask, Tidy and Suggest Tasks pick a Claude in Settings:
+
+- **Claude Code**: runs your installed `claude` in print mode, so requests count against your own
+  Claude plan. Sign in to it once in Terminal first. It runs in an empty folder with no tools, MCP
+  servers, skills, settings or saved sessions; it only reads the prompt and writes an answer.
+- **Anthropic API key**: kept in the Keychain and sent only to api.anthropic.com.
+
+Either way the app allows 50 Claude requests a day. Because it starts `claude`, the main app is not
+sandboxed; the widget still is.
 
 ## Keys
 
-Signing in once pairs the Mac (`POST /api/app/pair`) and returns two keys:
+**On this Mac:** the three connector addresses (claude, chatgpt, dashboard) are in the login
+Keychain. The app uses the dashboard one. The widget gets only counts, dots and task titles through
+the app group, and ticks it finishes are handed to the app to send. Settings > Disconnect This Mac
+forgets the addresses on this Mac; your Brain and connectors keep working.
+
+**Through your dashboard:** signing in once pairs the Mac (`POST /api/app/pair`) and returns two keys:
 
 - the **app key**, in the login Keychain, works like a signed-in browser;
 - the **widget key**, in the app group container, can only read `/api/widget` and tick tasks done.
@@ -48,6 +78,9 @@ To cut off every paired Mac at once, delete `app-tokens.json` in the server's st
 
 ## Testing
 
-Debug builds only: `BRAIN_SNAPSHOT=1 BRAIN_TEST_TOKEN=<app key>` renders every screen and widget size
+Debug builds only: `BRAIN_SNAPSHOT=1 BRAIN_TEST_CONNECTOR=<connector address>` runs the "this Mac"
+mode against that Brain without touching the Keychain, prints what worked (counts only, never memory
+text), and renders the setup and Tidy screens; add `BRAIN_TEST_NO_CLAUDE=1` to skip Claude.
+`BRAIN_SNAPSHOT=1 BRAIN_TEST_TOKEN=<app key>` renders every screen and widget size
 to PNGs in the app's temp folder. To use a local demo server, write its address into the app group's
 defaults (`defaults write ~/Library/Group\ Containers/<team>.<bundle id>/Library/Preferences/<team>.<bundle id> server http://localhost:4747`).

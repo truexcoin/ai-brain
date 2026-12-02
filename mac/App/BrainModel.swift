@@ -94,6 +94,11 @@ final class BrainModel {
 
     var chat: [ChatTurn] = []
     var asking = false
+    // Tidy
+    var tidyItems: [TidySuggestion] = []
+    var tidying = false
+    var tidyRan = false
+    var tidyError: String?
     var claudeLeft: Int?
 
     let bridge = MapBridge()
@@ -210,6 +215,40 @@ final class BrainModel {
 
     // MARK: Changing
 
+    func tidy() async {
+        guard !tidying else { return }
+        tidying = true; tidyError = nil; tidyItems = []
+        do {
+            try await api.stream("api/tidy", body: [:]) { ev in
+                switch ev["t"] as? String {
+                case "start": self.claudeLeft = ev["left"] as? Int
+                case "result":
+                    self.tidyItems = (ev["suggestions"] as? [[String: Any]] ?? []).compactMap(TidySuggestion.init)
+                case "error": self.tidyError = Self.claudeError(ev["code"] as? String)
+                default: break
+                }
+            }
+        } catch BrainError.server(let code) {
+            tidyError = Self.claudeError(code)
+        } catch {
+            tidyError = error.localizedDescription
+        }
+        tidyRan = true
+        tidying = false
+    }
+
+    func apply(_ s: TidySuggestion) async throws {
+        switch s.kind {
+        case "merge", "update":
+            _ = try await api.request("PATCH", "api/memories/\(s.ids[0])", body: ["content": s.content, "category": s.category])
+            for id in s.ids.dropFirst() { _ = try await api.request("DELETE", "api/memories/\(id)") }
+        default:
+            for id in s.ids { _ = try await api.request("DELETE", "api/memories/\(id)") }
+        }
+        tidyItems.removeAll { $0.id == s.id }
+        await load()
+    }
+
     func remember(_ content: String, category: String) async throws -> Int {
         struct R: Decodable { var id: Int }
         let r = try await api.decode(R.self, "POST", "api/memories",
@@ -303,12 +342,17 @@ final class BrainModel {
 
     static func claudeError(_ code: String?) -> String {
         switch code {
-        case "key": "Claude's key on your Brain isn't working. Check it in the server's settings."
+        case "key": Brain.isLocal ? "Your Anthropic key isn't working. Check it in Settings." : "Claude's key on your Brain isn't working. Check it in the server's settings."
+        case "no_claude_code": "Claude Code isn't installed on this Mac. Install it, or choose an API key in Settings."
+        case "login": "Claude Code isn't signed in. Open Terminal, run claude, and sign in, then try again."
+        case "plan_limit": "You've reached your Claude plan's limit for now. Try again later."
+        case "invalid": "Ask something between 1 and 600 characters."
+        case "claude_code_failed": "Claude Code didn't answer. Run claude in Terminal to check it's signed in and up to date."
         case "busy": "Claude is busy right now. Try again in a minute."
         case "refused": "Claude couldn't answer that one. Try asking another way."
         case "unreachable": "Can't reach Claude. Check your connection and try again."
         case "daily_limit": "Claude has used today's 50 requests. Ask again tomorrow."
-        case "claude_off": "Claude isn't set up on your Brain yet."
+        case "claude_off": Brain.isLocal ? "Claude is off. Choose Claude Code or an API key in Settings." : "Claude isn't set up on your Brain yet."
         default: "Something went wrong. Try again."
         }
     }
@@ -318,6 +362,10 @@ extension BrainAPI {
     /// Server-sent events (the Ask stream): calls `onEvent` on the main actor for each event.
     @MainActor
     func stream(_ path: String, body: [String: Any], onEvent: @escaping @MainActor ([String: Any]) -> Void) async throws {
+        if Brain.isLocal {
+            try await LocalBrain.shared.stream(path, body: body) { ev in await MainActor.run { onEvent(ev) } }
+            return
+        }
         var req = URLRequest(url: Brain.server.appending(path: path), timeoutInterval: 180)
         req.httpMethod = "POST"
         req.setValue("1", forHTTPHeaderField: "X-Brain-Dashboard")
@@ -353,17 +401,26 @@ extension BrainAPI {
 @MainActor
 final class MapBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     let webView: WKWebView
+    private let scheme: LocalWebScheme
     var onSelect: ((Int?) -> Void)?
     private var ready = false
+    var isReady: Bool { ready }
     private var pending: [String] = []
     private var started = false
 
     override init() {
         let config = WKWebViewConfiguration()
+        let scheme = LocalWebScheme()
         config.websiteDataStore = .default()
+        config.setURLSchemeHandler(scheme, forURLScheme: LocalWebScheme.scheme)
         let controller = WKUserContentController()
         config.userContentController = controller
+        #if DEBUG
+        controller.addUserScript(WKUserScript(source: "window.__errs=[];addEventListener('error',e=>__errs.push(String(e.message)+' @'+(e.filename||'')+':'+(e.lineno||'')),true);addEventListener('unhandledrejection',e=>__errs.push('rejected: '+String(e.reason)));",
+                                              injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        #endif
         webView = WKWebView(frame: .zero, configuration: config)
+        self.scheme = scheme
         super.init()
         controller.add(WeakHandler(self), name: "brain")
         webView.navigationDelegate = self
@@ -380,6 +437,10 @@ final class MapBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         started = true
         self.session = session
         generation += 1
+        if Brain.isLocal {   // this Mac runs the Brain: the page comes from inside the app
+            webView.load(URLRequest(url: LocalWebScheme.home))
+            return
+        }
         let gen = generation
         Task { @MainActor in
             // Reuse the stored sign-in; if the map hasn't loaded after a few seconds (signed out,
@@ -468,7 +529,7 @@ final class MapBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     // The map's own page only; links to other sites open in the browser.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = action.request.url, let host = url.host() else { return .allow }
-        if host == Brain.server.host() { return .allow }
+        if host == Brain.server.host() || url.scheme == LocalWebScheme.scheme { return .allow }
         if action.navigationType == .linkActivated { NSWorkspace.shared.open(url) }
         return .cancel
     }

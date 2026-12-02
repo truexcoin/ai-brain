@@ -8,7 +8,70 @@ import SwiftUI
 enum Snapshot {
     static var enabled: Bool { ProcessInfo.processInfo.environment["BRAIN_SNAPSHOT"] != nil }
 
+    static var localTest: Bool { ProcessInfo.processInfo.environment["BRAIN_TEST_CONNECTOR"] != nil }
+
+    /// BRAIN_TEST_CONNECTOR=<connector address>: runs "this Mac" mode against that Brain and prints what
+    /// worked. Prints counts and lengths only, never memory text.
+    static func runLocal(_ model: AppModel, _ brain: BrainModel) async {
+        func say(_ s: String) { print("LOCAL \(s)"); fflush(stdout) }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let t0 = Date()
+        await brain.load()
+        say("memories \(brain.memories.count) links \(brain.links.count) error \(brain.error ?? "none") \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+        await model.refresh()
+        say("tasks open \(model.tasks.count) done \(model.done.count) widget count \(model.widget?.count ?? -1) dots \(model.widget?.dots.count ?? -1) error \(model.error ?? "none")")
+        // write path: add, tick, delete one test task
+        let before = model.tasks.count
+        await model.add(title: "Brain app test task (deleting now)", due: nil, priority: 0)
+        if let t = model.tasks.first(where: { $0.title.hasPrefix("Brain app test task") }) {
+            await model.toggle(t)
+            await model.delete(t)
+        }
+        await model.refresh()
+        say("task add/tick/delete back to \(model.tasks.count) (was \(before)) error \(model.error ?? "none")")
+        // search
+        brain.query = "project"
+        try? await Task.sleep(for: .seconds(3))
+        say("search results \(brain.results?.count ?? -1)")
+        brain.query = ""
+        // the map page from inside the app
+        brain.start(session: { nil })
+        for _ in 0..<40 where !(brain.bridge.isReady) { try? await Task.sleep(for: .milliseconds(500)) }
+        say("map loaded \(brain.bridge.isReady)")
+        if !brain.bridge.isReady {
+            let probe = "JSON.stringify({url: location.href, state: document.readyState, cls: document.documentElement.className, embed: !!window.brainEmbed, errs: window.__errs, cards: document.querySelectorAll('.card').length})"
+            let r = try? await brain.bridge.webView.evaluateJavaScript(probe)
+            say("map probe \(String(describing: r))")
+        }
+        let skipClaude = ProcessInfo.processInfo.environment["BRAIN_TEST_NO_CLAUDE"] != nil
+        // Claude through Claude Code
+        if !skipClaude {
+        say("claude source \(ClaudeEngine.shared.source.rawValue) path \(ClaudeEngine.claudeCodePath() != nil)")
+        let t1 = Date()
+        await brain.ask("In one sentence, what is one project I'm working on?")
+        if let turn = brain.chat.last {
+            let cites = BrainModel.citations(in: turn.answer).count
+            say("ask state \(turn.state) answer chars \(turn.answer.count) citations \(cites) thinking chars \(turn.thinking.count) \(Int(Date().timeIntervalSince(t1)))s")
+        }
+        let t2 = Date()
+        await brain.tidy()
+        say("tidy suggestions \(brain.tidyItems.count) kinds \(Set(brain.tidyItems.map(\.kind)).sorted()) error \(brain.tidyError ?? "none") \(Int(Date().timeIntervalSince(t2)))s")
+        let t3 = Date()
+        await model.suggest()
+        say("suggest tasks \(model.suggestions.count) error \(model.suggestError ?? "none") \(Int(Date().timeIntervalSince(t3)))s")
+        say("claude left \(ClaudeEngine.shared.left)")
+        }
+        // screens with no memory text
+        window(WelcomeView().environment(model), 900, 760, dir.appending(path: "welcome.png"))
+        window(SettingsView().environment(model), 520, 760, dir.appending(path: "settings-local.png"))
+        window(TidyView().environment(brain), 900, 700, dir.appending(path: "tidy.png"))
+        say("SNAPSHOTS \(dir.path)")
+        NSApp.terminate(nil)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
+        if localTest { return await runLocal(model, brain) }
         await model.refresh()
         await brain.load()
         await model.suggest()

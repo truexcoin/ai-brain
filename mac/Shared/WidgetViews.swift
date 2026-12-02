@@ -13,8 +13,15 @@ struct FinishTaskIntent: AppIntent {
     init(taskID: Int) { self.taskID = taskID }
 
     func perform() async throws -> some IntentResult {
-        guard let token = Shared.widgetToken else { return .result() }
-        try await BrainAPI(token: token).setDone(taskID, true)
+        if Brain.isLocal {
+            // The app holds this Mac's Brain: leave the tick for it and wake it up.
+            Shared.pendingTicks = Array(Set(Shared.pendingTicks + [taskID]))
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                 CFNotificationName(Brain.ticksNotice as CFString), nil, nil, true)
+        } else {
+            guard let token = Shared.widgetToken else { return .result() }
+            try await BrainAPI(token: token).setDone(taskID, true)
+        }
         if var snap = Shared.snapshot {
             snap.tasks.removeAll { $0.id == taskID }
             snap.openTasks = max(0, snap.openTasks - 1)

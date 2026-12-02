@@ -18,6 +18,26 @@ enum Brain {
         return URL(string: "https://invalid.example")!
     }
 
+    /// "Set up a new Brain" mode: the app is its own server and talks to the Brain on Supabase directly.
+    /// Otherwise it connects to a Brain dashboard website (BRAIN_SERVER).
+    static var isLocal: Bool {
+        get {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["BRAIN_TEST_CONNECTOR"] != nil { return true }
+            #endif
+            return UserDefaults(suiteName: group)?.string(forKey: "mode") == "local"
+        }
+        set {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["BRAIN_TEST_CONNECTOR"] != nil { return }
+            #endif
+            UserDefaults(suiteName: group)?.set(newValue ? "local" : "remote", forKey: "mode")
+        }
+    }
+
+    /// The app posts this when it should apply ticks the widget saved (on this Mac's own Brain).
+    static let ticksNotice = "com.brain.widget-ticks"
+
     static var container: URL? {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
     }
@@ -116,12 +136,14 @@ enum BrainError: LocalizedError, Sendable {
 
     var errorDescription: String? {
         switch self {
-        case .signedOut: "This Mac isn't connected to your Brain. Sign in again."
+        case .signedOut: Brain.isLocal ? "This Mac can't read your connector address from the Keychain. Quit Brain and open it again, and click Allow if asked."
+            : "This Mac isn't connected to your Brain. Sign in again."
         case .wrongPassword: "That password isn't right. Try again."
         case .locked(let s): "Too many tries. Wait \(max(1, s / 60)) minutes, then try again."
         case .offline: "Can't reach your Brain. Check your internet connection and try again."
         case .claudeOff: "Claude isn't set up on your Brain, so suggestions are off."
         case .dailyLimit: "Claude has used today's 50 requests. Suggestions come back tomorrow."
+        case .server("connector_refused"): "Your connector didn't accept this Mac's address. Disconnect in Settings, then use Use a Brain I Already Have with a current address."
         case .server(let code): "Your Brain said “\(code)”. Try again in a moment."
         }
     }
@@ -130,7 +152,14 @@ enum BrainError: LocalizedError, Sendable {
 struct BrainAPI: Sendable {
     var token: String
 
+    /// In "this Mac" mode the app answers every request itself (set by the app at launch).
+    nonisolated(unsafe) static var local: (@Sendable (String, String, Data?) async throws -> Data)?
+
     func request(_ method: String, _ path: String, body: [String: Any?]? = nil) async throws -> Data {
+        if Brain.isLocal, let local = Self.local {
+            let data = try body.map { try JSONSerialization.data(withJSONObject: $0.mapValues { $0 ?? NSNull() }) }
+            return try await local(method, path, data)
+        }
         let parts = path.split(separator: "?", maxSplits: 1).map(String.init)
         var url = Brain.server.appending(path: parts[0])
         if parts.count == 2, var c = URLComponents(url: url, resolvingAgainstBaseURL: false) {
@@ -191,6 +220,18 @@ enum Shared {
             } else {
                 try? FileManager.default.removeItem(at: u)
             }
+        }
+    }
+
+    /// Tasks the widget ticked done while the Brain is run by the app ("this Mac" mode); the app
+    /// applies them and empties the list.
+    static var pendingTicks: [Int] {
+        get { url("ticks.json").flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode([Int].self, from: $0) } ?? [] }
+        set {
+            guard let u = url("ticks.json") else { return }
+            try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if newValue.isEmpty { try? FileManager.default.removeItem(at: u) }
+            else if let d = try? JSONEncoder().encode(newValue) { try? d.write(to: u, options: .atomic) }
         }
     }
 

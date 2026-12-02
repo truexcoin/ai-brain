@@ -16,7 +16,7 @@ to add, edit and forget.
 | --- | --- | --- |
 | **Connector** | An MCP server that Claude, ChatGPT and other AIs use to `remember`, `recall`, `update_memory` and `forget` facts about you, and to manage to-dos. Memories are searched by meaning (embeddings made inside Supabase, no extra key). | `supabase/` |
 | **Dashboard** | A web page that shows every memory on a 3D map placed by meaning, with search, Remember, Edit and Forget. **Ask** answers questions about you from your memories and cites them. **Tidy** suggests merges and fixes. **Import** brings in what another AI already knows. | `serve.py`, `claude.py`, `web/` |
-| **Mac app** | A native app with the map, memories, an Ask chat and a to-do list, plus a menu bar extra and a desktop widget. | `mac/` |
+| **Mac app** | A native app with the map, memories, Ask, Tidy and a to-do list, plus a menu bar extra and a desktop widget. It can set up a whole Brain for you and run it with no server. | `mac/` |
 
 ## Try it in one minute
 
@@ -51,6 +51,14 @@ of questions and runs the setup for you, without your keys passing through the c
 
 When it's done, paste the "claude" address from `my-connectors.txt` into Claude (Settings >
 Connectors > Add custom connector) and the "chatgpt" one into ChatGPT.
+
+## No server? Use the Mac app
+
+The Mac app can do the whole setup itself and then be the dashboard, so you don't need a server or
+the command line after building it. Choose **Set Up a New Brain**, paste a Supabase access token, and
+it makes the project, database, connector and keys, then shows the addresses to paste into Claude
+and ChatGPT. Ask, Tidy and Suggest Tasks use your own Claude Code (and your Claude plan) if it's
+installed and signed in, or an Anthropic API key. See [`mac/README.md`](mac/README.md) to build it.
 
 ## Set it up by hand
 
@@ -152,8 +160,9 @@ needs them.
 
 ### 7. The Mac app (optional)
 
-See [`mac/README.md`](mac/README.md). You change three settings, build, and sign in with your
-dashboard password.
+See [`mac/README.md`](mac/README.md). You change two settings and build. Then either sign in with
+your dashboard password, or choose "Use a Brain I Already Have" and paste the "dashboard" address
+from `my-connectors.txt` to run without the dashboard.
 
 ## How your data is kept
 
@@ -165,7 +174,9 @@ dashboard password.
 - The connector tells every AI never to save passwords, API keys or account numbers. That's an
   instruction, not a filter, so don't paste secrets into a chat that uses it.
 - Ask sends Claude your question plus the text, topic and date of your memories. Nothing else
-  leaves your server.
+  leaves your server (or, with the Mac app, your Mac). The Mac app sends it through your own Claude
+  Code, which runs with no tools, MCP servers or project settings, or straight to Anthropic with
+  your API key.
 
 ## Licence
 

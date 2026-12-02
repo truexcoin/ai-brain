@@ -20,10 +20,11 @@ targets:
     type: application
     platform: macOS
     sources: [App, Shared]
+    # Not sandboxed: on "this Mac" the app is the Brain's server and runs the user's own Claude Code.
+    # The widget stays sandboxed.
     entitlements:
       path: App/Brain.entitlements
       properties:
-        com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
         com.apple.security.application-groups: [$(DEVELOPMENT_TEAM).$(BRAIN_BUNDLE_ID)]
     info:
@@ -44,7 +45,18 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(BRAIN_BUNDLE_ID)
         PRODUCT_NAME: Brain
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ENABLE_APP_SANDBOX: YES
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    postBuildScripts:
+      - name: Bundle the map page and the Supabase files
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          R="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          mkdir -p "$R/web" "$R/supabase/functions/brain"
+          rsync -a --delete --exclude .DS_Store "$SRCROOT/../web/" "$R/web/"
+          cp "$SRCROOT/../supabase/schema.sql" "$R/supabase/schema.sql"
+          cp "$SRCROOT/../supabase/functions/brain/index.ts" "$R/supabase/functions/brain/index.ts"
     dependencies:
       - target: BrainWidget
   BrainWidget:
