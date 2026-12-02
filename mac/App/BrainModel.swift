@@ -1,0 +1,475 @@
+// Memories, search and Ask, natively. The 3D map is the dashboard's own map in a web view
+// (?embed shows the map alone); MapBridge keeps it in step with the native lists both ways.
+import AppKit
+import Foundation
+import Observation
+import WebKit
+
+struct Memory: Codable, Identifiable, Hashable, Sendable {
+    var id: Int
+    var content: String
+    var category: String
+    var source: String
+    var created_at: String?
+    var updated_at: String?
+
+    /// "ChatGPT", "Claude Code", "Import"…
+    var sourceName: String {
+        switch source.lowercased() {
+        case "chatgpt": "ChatGPT"
+        case "claude-code": "Claude Code"
+        case "mac": "Mac"
+        default: source.replacingOccurrences(of: "-", with: " ").capitalized
+        }
+    }
+
+    var savedDate: Date? {
+        (updated_at ?? created_at).flatMap { ISO8601DateFormatter.brain.date(from: $0) }
+    }
+}
+
+extension ISO8601DateFormatter {
+    static let brain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+}
+
+struct ChatTurn: Identifiable, Hashable {
+    enum State: Hashable { case thinking, writing, done, failed(String) }
+    let id = UUID()
+    var question: String
+    var thinking = ""
+    var answer = ""
+    var state: State = .thinking
+    var cut = false
+}
+
+/// Same colours as the dashboard's map (web/app.js colorOf).
+enum TopicColor {
+    static let palette: [String: String] = [
+        "person": "#ff5fa8", "project": "#5b8cff", "cars": "#ff9a3c", "preference": "#a77bff", "tennis": "#b6ff3c",
+        "sport": "#4dff8f", "tech": "#2ff0d8", "identity": "#ffd84a", "school": "#3fd6ff", "music": "#ff4f6d",
+        "health": "#6bff6b", "family": "#f39bff", "work": "#8fb8ff", "money": "#ffe94a", "goal": "#ff8a7a",
+        "career": "#9da8ff", "test": "#94a3b8", "general": "#cfd8e6", "hobby": "#ffb25c",
+    ]
+
+    static func hex(_ cat: String) -> String {
+        if let h = palette[cat] { return h }
+        var h = 0
+        for u in cat.unicodeScalars { h = (h * 31 + Int(u.value)) % 360 }
+        let s = 0.85, l = 0.70
+        let c = (1 - abs(2 * l - 1)) * s, x = c * (1 - abs((Double(h) / 60).truncatingRemainder(dividingBy: 2) - 1)), m = l - c / 2
+        let (r, g, b): (Double, Double, Double) = switch h {
+        case 0..<60: (c, x, 0)
+        case 60..<120: (x, c, 0)
+        case 120..<180: (0, c, x)
+        case 180..<240: (0, x, c)
+        case 240..<300: (x, 0, c)
+        default: (c, 0, x)
+        }
+        return String(format: "#%02x%02x%02x", Int(((r + m) * 255).rounded()), Int(((g + m) * 255).rounded()), Int(((b + m) * 255).rounded()))
+    }
+}
+
+@Observable @MainActor
+final class BrainModel {
+    var memories: [Memory] = []
+    var links: [(Int, Int, Double)] = []
+    var loaded = false
+    var error: String?
+
+    var selected: Int? {
+        didSet { if !fromMap { bridge.select(selected) } }
+    }
+    var topic: String? {
+        didSet { if topic != oldValue { bridge.topic(topic); selected = nil } }
+    }
+    var query = "" {
+        didSet { if query != oldValue { scheduleSearch() } }
+    }
+    var results: [Int: Double]?
+    var searching = false
+
+    var chat: [ChatTurn] = []
+    var asking = false
+    var claudeLeft: Int?
+
+    let bridge = MapBridge()
+    private var fromMap = false
+    private var searchTask: Task<Void, Never>?
+    private var askTask: Task<Void, Never>?
+    private var poll: Task<Void, Never>?
+    private var api: BrainAPI { BrainAPI(token: Keychain.token ?? "") }
+
+    init() {
+        bridge.onSelect = { [weak self] id in
+            guard let self else { return }
+            self.fromMap = true
+            self.selected = id
+            self.fromMap = false
+        }
+    }
+
+    func start(session: @escaping () async -> HTTPCookie?) {
+        bridge.start(session: session)
+        poll?.cancel()
+        poll = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.load()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    func stop() {
+        poll?.cancel()
+        askTask?.cancel()
+        searchTask?.cancel()
+        memories = []; links = []; chat = []; selected = nil; loaded = false
+        query = ""; results = nil; topic = nil; claudeLeft = nil; asking = false; searching = false
+        bridge.stop()
+    }
+
+    // MARK: Reading
+
+    private struct MapResponse: Decodable {
+        var memories: [Memory]
+        var links: [[Double]]
+    }
+
+    func load() async {
+        do {
+            let r = try await api.decode(MapResponse.self, "GET", "api/memories")
+            memories = r.memories
+            links = r.links.compactMap { $0.count >= 3 ? (Int($0[0]), Int($0[1]), $0[2]) : nil }
+            loaded = true
+            error = nil
+            if let s = selected, !memories.contains(where: { $0.id == s }) { selected = nil }
+            if let t = topic, !memories.contains(where: { $0.category == t }) { topic = nil }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    var topics: [(name: String, count: Int)] {
+        Dictionary(grouping: memories, by: \.category).map { ($0.key, $0.value.count) }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name }
+    }
+
+    /// The list beside the map: the topic filter, then search results best first, else newest first.
+    var visible: [Memory] {
+        var list = topic.map { t in memories.filter { $0.category == t } } ?? memories
+        if let results {
+            list = list.filter { results[$0.id] != nil }.sorted { (results[$0.id] ?? 0) > (results[$1.id] ?? 0) }
+        } else {
+            list.sort { ($0.updated_at ?? "") > ($1.updated_at ?? "") }
+        }
+        return list
+    }
+
+    func memory(_ id: Int?) -> Memory? { id.flatMap { i in memories.first { $0.id == i } } }
+
+    /// The memories joined to this one on the map, closest first.
+    func connected(to id: Int) -> [(Memory, Double)] {
+        links.compactMap { a, b, s -> (Memory, Double)? in
+            let other = a == id ? b : b == id ? a : nil
+            return other.flatMap { o in memory(o).map { ($0, s) } }
+        }
+        .sorted { $0.1 > $1.1 }
+    }
+
+    private func scheduleSearch() {
+        searchTask?.cancel()
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else {
+            results = nil
+            searching = false
+            bridge.search("")
+            return
+        }
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled else { return }
+            self.searching = true
+            defer { if !Task.isCancelled { self.searching = false } }
+            struct R: Decodable { struct Hit: Decodable { var id: Int; var score: Double }; var results: [Hit] }
+            let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+?#"))) ?? ""
+            let r = try? await self.api.decode(R.self, "GET", "api/search?q=\(encoded)")
+            guard !Task.isCancelled else { return }
+            guard let r else {
+                self.results = [:]
+                self.error = "Search didn't work. Check your connection and try again."
+                return
+            }
+            self.results = Dictionary(r.results.map { ($0.id, $0.score) }, uniquingKeysWith: max)
+            self.bridge.search(q)
+        }
+    }
+
+    // MARK: Changing
+
+    func remember(_ content: String, category: String) async throws -> Int {
+        struct R: Decodable { var id: Int }
+        let r = try await api.decode(R.self, "POST", "api/memories",
+                                     body: ["content": content, "category": category.isEmpty ? nil : category])
+        await load()
+        bridge.reload()
+        selected = r.id
+        return r.id
+    }
+
+    func edit(_ m: Memory, content: String, category: String) async throws {
+        var body: [String: Any?] = [:]
+        if content != m.content { body["content"] = content }
+        if category != m.category { body["category"] = category }
+        guard !body.isEmpty else { return }
+        _ = try await api.request("PATCH", "api/memories/\(m.id)", body: body)
+        await load()
+        bridge.reload()
+    }
+
+    func forget(_ m: Memory) async throws {
+        _ = try await api.request("DELETE", "api/memories/\(m.id)")
+        selected = nil
+        memories.removeAll { $0.id == m.id }
+        await load()
+        bridge.reload()
+    }
+
+    // MARK: Ask
+
+    func ask(_ question: String) async {
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !asking else { return }
+        asking = true
+        let history = chat.filter { $0.state == .done }.suffix(4).map { ["q": $0.question, "a": $0.answer] }
+        let turn = ChatTurn(question: String(q.prefix(600)))
+        chat.append(turn)
+        let id = turn.id
+        // Every update looks the turn up by id: the chat can be cleared (New Chat, sign-out) mid-answer.
+        func update(_ f: (inout ChatTurn) -> Void) {
+            if let i = chat.firstIndex(where: { $0.id == id }) { f(&chat[i]) }
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var ended = false
+            do {
+                try await self.api.stream("api/ask", body: ["question": turn.question, "history": Array(history)]) { ev in
+                    switch ev["t"] as? String {
+                    case "start": self.claudeLeft = ev["left"] as? Int
+                    case "think": update { $0.thinking += ev["v"] as? String ?? "" }
+                    case "text": update { $0.state = .writing; $0.answer += ev["v"] as? String ?? "" }
+                    case "cut": update { $0.cut = true }
+                    case "done": ended = true
+                    case "error":
+                        ended = true
+                        update { $0.state = .failed(Self.claudeError(ev["code"] as? String)) }
+                    default: break
+                    }
+                }
+                update { t in
+                    if case .failed = t.state { return }
+                    if ended { t.state = .done } else if t.answer.isEmpty {
+                        t.state = .failed("The answer didn't arrive. Check your connection and try again.")
+                    } else { t.cut = true; t.state = .done }
+                }
+            } catch is CancellationError {
+            } catch BrainError.server(let code) {
+                update { $0.state = .failed(Self.claudeError(code)) }
+            } catch {
+                update { $0.state = .failed(error.localizedDescription) }
+            }
+            // Light up the first memory the answer cites.
+            if let t = self.chat.first(where: { $0.id == id }), let first = Self.citations(in: t.answer).first {
+                self.bridge.select(first)
+            }
+        }
+        askTask = task
+        await task.value
+        asking = false
+    }
+
+    func newChat() {
+        askTask?.cancel()
+        chat = []
+        asking = false
+    }
+
+    static func citations(in text: String) -> [Int] {
+        text.matches(of: /\[#(\d+)\]/).compactMap { Int($0.1) }
+    }
+
+    static func claudeError(_ code: String?) -> String {
+        switch code {
+        case "key": "Claude's key on your Brain isn't working. Check it in the server's settings."
+        case "busy": "Claude is busy right now. Try again in a minute."
+        case "refused": "Claude couldn't answer that one. Try asking another way."
+        case "unreachable": "Can't reach Claude. Check your connection and try again."
+        case "daily_limit": "Claude has used today's 50 requests. Ask again tomorrow."
+        case "claude_off": "Claude isn't set up on your Brain yet."
+        default: "Something went wrong. Try again."
+        }
+    }
+}
+
+extension BrainAPI {
+    /// Server-sent events (the Ask stream): calls `onEvent` on the main actor for each event.
+    @MainActor
+    func stream(_ path: String, body: [String: Any], onEvent: @escaping @MainActor ([String: Any]) -> Void) async throws {
+        var req = URLRequest(url: Brain.server.appending(path: path), timeoutInterval: 180)
+        req.httpMethod = "POST"
+        req.setValue("1", forHTTPHeaderField: "X-Brain-Dashboard")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+        do { (bytes, response) = try await URLSession.shared.bytes(for: req) } catch { throw BrainError.offline }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            var data = Data()
+            for try await b in bytes { data.append(b) }
+            let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            switch (status, code) {
+            case (401, _): throw BrainError.signedOut
+            case (429, "daily_limit"): throw BrainError.dailyLimit
+            case (503, _): throw BrainError.claudeOff
+            default: throw BrainError.server(code ?? "error \(status)")
+            }
+        }
+        for try await line in bytes.lines where line.hasPrefix("data: ") {
+            if let d = line.dropFirst(6).data(using: .utf8),
+               let ev = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                onEvent(ev)
+            }
+        }
+    }
+}
+
+// MARK: - The map
+
+@MainActor
+final class MapBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    let webView: WKWebView
+    var onSelect: ((Int?) -> Void)?
+    private var ready = false
+    private var pending: [String] = []
+    private var started = false
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        let controller = WKUserContentController()
+        config.userContentController = controller
+        webView = WKWebView(frame: .zero, configuration: config)
+        super.init()
+        controller.add(WeakHandler(self), name: "brain")
+        webView.navigationDelegate = self
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = NSColor(red: 0.008, green: 0.012, blue: 0.031, alpha: 1)
+        webView.allowsMagnification = false
+    }
+
+    private var session: (() async -> HTTPCookie?)?
+    private var generation = 0
+
+    func start(session: @escaping () async -> HTTPCookie?) {
+        guard !started else { return }
+        started = true
+        self.session = session
+        generation += 1
+        let gen = generation
+        Task { @MainActor in
+            // Reuse the stored sign-in; if the map hasn't loaded after a few seconds (signed out,
+            // expired), make a fresh one and load again, once.
+            let store = self.webView.configuration.websiteDataStore.httpCookieStore
+            let host = Brain.server.host() ?? ""
+            if !(await store.allCookies()).contains(where: { $0.domain.contains(host) && $0.name.contains("brain") }),
+               let cookie = await session() {
+                await store.setCookie(cookie)
+            }
+            await self.open(gen)
+            try? await Task.sleep(for: .seconds(8))
+            guard gen == self.generation, self.started, !self.ready else { return }
+            if let cookie = await session() {
+                await self.webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+                await self.open(gen)
+            }
+        }
+    }
+
+    private func open(_ gen: Int) async {
+        guard gen == generation, started else { return }
+        var c = URLComponents(url: Brain.server, resolvingAgainstBaseURL: false)!
+        c.path = "/"
+        c.query = "embed"
+        webView.load(URLRequest(url: c.url!))
+    }
+
+    func stop() {
+        started = false
+        generation += 1
+        ready = false
+        pending = []
+        webView.loadHTMLString("", baseURL: nil)
+    }
+
+    /// Removes the dashboard sign-in from the app's web storage (on Disconnect).
+    static func forgetCookies() async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        guard let host = Brain.server.host(), !host.isEmpty else { return }
+        for c in await store.allCookies() where c.domain == host || c.domain == "." + host {
+            await store.deleteCookie(c)
+        }
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any] else { return }
+        switch body["type"] as? String {
+        case "select": onSelect?(body["id"] as? Int)
+        case "loaded":
+            if !ready, started {
+                ready = true
+                pending.forEach { webView.evaluateJavaScript($0) }
+                pending = []
+            }
+        default: break
+        }
+    }
+
+    private func call(_ js: String) {
+        if ready { webView.evaluateJavaScript(js) } else { pending.append(js) }
+    }
+
+    /// A Swift string as a JavaScript string literal (JSON-escaped, so it can't break out).
+    private func lit(_ s: String?) -> String {
+        guard let s, let d = try? JSONSerialization.data(withJSONObject: [s]), let a = String(data: d, encoding: .utf8) else { return "null" }
+        return String(a.dropFirst().dropLast())
+    }
+
+    private final class WeakHandler: NSObject, WKScriptMessageHandler {
+        weak var target: MapBridge?
+        init(_ t: MapBridge) { target = t }
+        func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+            target?.userContentController(c, didReceive: m)
+        }
+    }
+
+    func select(_ id: Int?) { call("brainEmbed.select(\(id.map(String.init) ?? "null"))") }
+    func topic(_ t: String?) { call("brainEmbed.topic(\(lit(t)))") }
+    func search(_ q: String) { call("brainEmbed.search(\(lit(q)))") }
+    func reload() { call("brainEmbed.reload()") }
+    func zoom(_ f: Double) { call("brainEmbed.zoom(\(f))") }
+    func reset() { call("brainEmbed.reset()") }
+    func depth() { call("brainEmbed.depth()") }
+
+    // The map's own page only; links to other sites open in the browser.
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard let url = action.request.url, let host = url.host() else { return .allow }
+        if host == Brain.server.host() { return .allow }
+        if action.navigationType == .linkActivated { NSWorkspace.shared.open(url) }
+        return .cancel
+    }
+}

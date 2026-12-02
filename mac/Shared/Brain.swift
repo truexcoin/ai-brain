@@ -1,0 +1,210 @@
+// Shared by the app and the widget: the data they exchange, how they reach the Brain dashboard,
+// and the small files they share through the app group.
+import Foundation
+
+enum Brain {
+    /// The app group, set at build time from project.yml (team ID + bundle ID).
+    static let group = Bundle.main.object(forInfoDictionaryKey: "BrainGroup") as? String ?? ""
+
+    /// The dashboard address, fixed at build time (BRAIN_SERVER in project.yml), so nothing on this Mac
+    /// can point the app somewhere else. Debug builds only: a `server` key in the app group's defaults
+    /// points the app and the widget at a local demo server for testing.
+    static var server: URL {
+        #if DEBUG
+        if let s = UserDefaults(suiteName: group)?.string(forKey: "server"), let u = URL(string: s) { return u }
+        #endif
+        if let s = Bundle.main.object(forInfoDictionaryKey: "BrainServer") as? String,
+           let u = URL(string: s), u.scheme == "https", u.host() != nil { return u }
+        return URL(string: "https://invalid.example")!
+    }
+
+    static var container: URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
+    }
+}
+
+// MARK: - Models
+
+struct BrainTask: Codable, Identifiable, Hashable, Sendable {
+    var id: Int
+    var title: String
+    var notes: String?
+    var due: String?          // YYYY-MM-DD
+    var priority: Int
+    var done: Bool
+    var done_at: String?
+    var source: String?
+    var created_at: String?
+
+    var dueDate: Date? { due.flatMap { BrainDate.day.date(from: $0) } }
+}
+
+struct TaskSuggestion: Codable, Identifiable, Hashable, Sendable {
+    var title: String
+    var why: String
+    var due: String?
+    var priority: Int
+    var id: String { title }
+}
+
+struct WidgetData: Codable, Sendable {
+    struct Topic: Codable, Hashable, Sendable { var name: String; var count: Int; var color: String }
+    struct Task: Codable, Hashable, Identifiable, Sendable { var id: Int; var title: String; var due: String?; var priority: Int }
+    var count: Int
+    var newToday: Int
+    var topics: [Topic]
+    var dots: [[Dot]]          // [x, y, "#rrggbb"]
+    var links: [[Int]]
+    var openTasks: Int
+    var tasks: [Task]
+    var at: String
+
+    enum Dot: Codable, Hashable, Sendable {
+        case number(Double), color(String)
+        init(from decoder: Decoder) throws {
+            let c = try decoder.singleValueContainer()
+            if let d = try? c.decode(Double.self) { self = .number(d) } else { self = .color(try c.decode(String.self)) }
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.singleValueContainer()
+            switch self { case .number(let d): try c.encode(d); case .color(let s): try c.encode(s) }
+        }
+        var number: Double { if case .number(let d) = self { d } else { 0 } }
+        var string: String { if case .color(let s) = self { s } else { "#cfd8e6" } }
+    }
+
+    static let placeholder = WidgetData(
+        count: 0, newToday: 0, topics: [], dots: [], links: [], openTasks: 0, tasks: [], at: "")
+}
+
+enum BrainDate {
+    static let day: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .autoupdatingCurrent
+        f.dateFormat = "yyyy-MM-dd"
+        f.defaultDate = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: .now)
+        return f
+    }()
+
+    /// "Today", "Tomorrow", "Fri", "Dec 12", or "2 days ago".
+    static func label(_ due: String?, now: Date = .now) -> String? {
+        guard let due, let d = day.date(from: due) else { return nil }
+        let cal = Calendar.current
+        let days = cal.dateComponents([.day], from: cal.startOfDay(for: now), to: cal.startOfDay(for: d)).day ?? 0
+        switch days {
+        case 0: return "Today"
+        case 1: return "Tomorrow"
+        case -1: return "Yesterday"
+        case ..<(-1): return "\(-days) days ago"
+        case 2...6: return d.formatted(.dateTime.weekday(.wide))
+        default: return d.formatted(.dateTime.month(.abbreviated).day())
+        }
+    }
+
+    static func isOverdue(_ due: String?, now: Date = .now) -> Bool {
+        guard let due, let d = day.date(from: due) else { return false }
+        return d < Calendar.current.startOfDay(for: now)
+    }
+}
+
+// MARK: - Talking to the dashboard server
+
+enum BrainError: LocalizedError, Sendable {
+    case signedOut, wrongPassword, locked(Int), offline, claudeOff, dailyLimit, server(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .signedOut: "This Mac isn't connected to your Brain. Sign in again."
+        case .wrongPassword: "That password isn't right. Try again."
+        case .locked(let s): "Too many tries. Wait \(max(1, s / 60)) minutes, then try again."
+        case .offline: "Can't reach your Brain. Check your internet connection and try again."
+        case .claudeOff: "Claude isn't set up on your Brain, so suggestions are off."
+        case .dailyLimit: "Claude has used today's 50 requests. Suggestions come back tomorrow."
+        case .server(let code): "Your Brain said “\(code)”. Try again in a moment."
+        }
+    }
+}
+
+struct BrainAPI: Sendable {
+    var token: String
+
+    func request(_ method: String, _ path: String, body: [String: Any?]? = nil) async throws -> Data {
+        let parts = path.split(separator: "?", maxSplits: 1).map(String.init)
+        var url = Brain.server.appending(path: parts[0])
+        if parts.count == 2, var c = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            c.percentEncodedQuery = parts[1]
+            url = c.url ?? url
+        }
+        var req = URLRequest(url: url, timeoutInterval: parts[0].contains("suggest") ? 120 : 30)
+        req.httpMethod = method
+        req.setValue("1", forHTTPHeaderField: "X-Brain-Dashboard")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body.mapValues { $0 ?? NSNull() })
+        }
+        let data: Data, response: URLResponse
+        do { (data, response) = try await URLSession.shared.data(for: req) } catch { throw BrainError.offline }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if (200..<300).contains(status) { return data }
+        let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String ?? "error \(status)"
+        switch (status, code) {
+        case (401, "wrong_password"): throw BrainError.wrongPassword
+        case (401, _): throw BrainError.signedOut
+        case (429, "locked"):
+            let wait = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["retryAfter"] as? Int ?? 900
+            throw BrainError.locked(wait)
+        case (429, "daily_limit"): throw BrainError.dailyLimit
+        case (503, "claude_off"): throw BrainError.claudeOff
+        case (502, "unreachable"): throw BrainError.offline
+        default: throw BrainError.server(code)
+        }
+    }
+
+    func decode<T: Decodable>(_ type: T.Type, _ method: String, _ path: String, body: [String: Any?]? = nil) async throws -> T {
+        try JSONDecoder().decode(T.self, from: try await request(method, path, body: body))
+    }
+
+    func widget() async throws -> WidgetData { try await decode(WidgetData.self, "GET", "api/widget") }
+
+    func setDone(_ id: Int, _ done: Bool) async throws {
+        _ = try await request("PATCH", "api/tasks/\(id)", body: ["done": done])
+    }
+}
+
+// MARK: - Files shared through the app group
+
+enum Shared {
+    private static func url(_ name: String) -> URL? { Brain.container?.appending(path: name) }
+
+    /// The widget's own read-only key (it can read widget data and tick tasks, nothing else).
+    static var widgetToken: String? {
+        get { url("widget-token").flatMap { try? String(contentsOf: $0, encoding: .utf8) } }
+        set {
+            guard let u = url("widget-token") else { return }
+            if let newValue {
+                try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data(newValue.utf8).write(to: u, options: [.atomic, .completeFileProtection])
+            } else {
+                try? FileManager.default.removeItem(at: u)
+            }
+        }
+    }
+
+    /// The last widget data the app saw, so the widget has something to show offline.
+    static var snapshot: WidgetData? {
+        get { url("widget.json").flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode(WidgetData.self, from: $0) } }
+        set {
+            guard let u = url("widget.json") else { return }
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: u, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: u)
+            }
+        }
+    }
+}

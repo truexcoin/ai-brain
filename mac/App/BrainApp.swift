@@ -1,0 +1,219 @@
+import SwiftUI
+import WebKit
+
+@main
+struct BrainApp: App {
+    @State private var model = AppModel()
+    @State private var brain = BrainModel()
+
+    var body: some Scene {
+        WindowGroup("Brain", id: "main") {
+            RootView()
+                .environment(model)
+                .environment(brain)
+                .preferredColorScheme(.dark)
+                .frame(minWidth: 880, minHeight: 580)
+        }
+        .defaultSize(width: 1320, height: 840)
+        .windowToolbarStyle(.unified)
+        .handlesExternalEvents(matching: ["*"])
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("New Task") { model.pane = .todo; model.focusAdd += 1 }
+                    .keyboardShortcut("t")
+                    .disabled(!model.connected)
+            }
+            CommandGroup(after: .toolbar) {
+                Button("Refresh") { Task { await model.refresh() } }
+                    .keyboardShortcut("r")
+                    .disabled(!model.connected)
+            }
+        }
+
+        MenuBarExtra {
+            MenuBarView().environment(model).preferredColorScheme(.dark)
+        } label: {
+            Image(systemName: "brain.head.profile")
+            if model.connected, !model.tasks.isEmpty { Text("\(model.tasks.count)") }
+        }
+        .menuBarExtraStyle(.window)
+
+        Settings {
+            SettingsView().environment(model).preferredColorScheme(.dark)
+        }
+    }
+}
+
+enum Pane: String, Hashable, CaseIterable {
+    case memories, ask, todo
+}
+
+enum SidebarItem: Hashable {
+    case pane(Pane)
+    case topic(String)
+}
+
+struct RootView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(BrainModel.self) private var brain
+
+    var body: some View {
+        Group {
+            if model.connected { MainView() } else { SignInView() }
+        }
+        .tint(Color(hex: "#a597ff"))
+        .onChange(of: model.connected, initial: true) { _, on in
+            if on { brain.start(session: { await model.webSession() }) } else { brain.stop() }
+        }
+        #if DEBUG
+        .task { if Snapshot.enabled { await Snapshot.run(model, brain) } }
+        #endif
+        .onOpenURL { url in
+            if url.host() == "todo" { model.pane = .todo }
+            if url.host() == "brain" { model.pane = .memories }
+        }
+    }
+}
+
+// MARK: - Sign in
+
+struct SignInView: View {
+    @Environment(AppModel.self) private var model
+    @State private var password = ""
+    @State private var busy = false
+    @State private var error: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        ZStack {
+            SpaceBackground().ignoresSafeArea()
+            VStack(spacing: 18) {
+                Image(systemName: "brain.head.profile")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(.white, Color(hex: "#a597ff"))
+                    .symbolEffect(.breathe, isActive: !busy)
+                VStack(spacing: 6) {
+                    Text("Connect to your Brain").font(.title.bold())
+                    Text("Enter your Brain dashboard password. This Mac gets its own key, so you only do this once.")
+                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                SecureField("Password", text: $password)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .focused($focused)
+                    .onSubmit(connect)
+                    .disabled(busy)
+                if let error {
+                    Text(error).font(.callout).foregroundStyle(Color(hex: "#ff8a7a")).multilineTextAlignment(.center)
+                }
+                Button(action: connect) {
+                    Text(busy ? "Connecting…" : "Connect").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.large)
+                .disabled(password.isEmpty || busy)
+                Text("Connects to \(Brain.server.host() ?? "your Brain").")
+                    .font(.caption).foregroundStyle(.tertiary)
+            }
+            .padding(32)
+            .frame(width: 400)
+            .glassEffect(.regular, in: .rect(cornerRadius: 28))
+        }
+        .onAppear { focused = true }
+    }
+
+    private func connect() {
+        guard !password.isEmpty, !busy else { return }
+        busy = true
+        error = nil
+        Task {
+            do { try await model.signIn(password: password) } catch { self.error = error.localizedDescription }
+            password = ""
+            busy = false
+        }
+    }
+}
+
+// MARK: - Main window
+
+struct MainView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(BrainModel.self) private var brain
+
+    var body: some View {
+        let selection = Binding<SidebarItem?>(
+            get: {
+                if model.pane == .memories, let t = brain.topic { return .topic(t) }
+                return .pane(model.pane)
+            },
+            set: { item in
+                switch item {
+                case .pane(let p)?:
+                    model.pane = p
+                    if p == .memories { brain.topic = nil }
+                case .topic(let t)?:
+                    model.pane = .memories
+                    brain.topic = t
+                case nil: break
+                }
+            })
+        NavigationSplitView {
+            List(selection: selection) {
+                Label("Memories", systemImage: "point.3.connected.trianglepath.dotted")
+                    .badge(brain.memories.count)
+                    .tag(SidebarItem.pane(.memories))
+                Label("Ask", systemImage: "sparkles").tag(SidebarItem.pane(.ask))
+                Label("To-do", systemImage: "checklist")
+                    .badge(model.tasks.count)
+                    .tag(SidebarItem.pane(.todo))
+                if !brain.topics.isEmpty {
+                    SwiftUI.Section("Topics") {
+                        ForEach(brain.topics, id: \.name) { t in
+                            Label {
+                                Text(t.name.capitalized)
+                            } icon: {
+                                Circle().fill(Color(hex: TopicColor.hex(t.name))).frame(width: 9, height: 9)
+                                    .shadow(color: Color(hex: TopicColor.hex(t.name)).opacity(0.8), radius: 3)
+                            }
+                            .badge(t.count)
+                            .tag(SidebarItem.topic(t.name))
+                        }
+                    }
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
+        } detail: {
+            switch model.pane {
+            case .memories: MemoriesPane()
+            case .ask: AskPane()
+            case .todo: TodoView()
+            }
+        }
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Form {
+            LabeledContent("Brain") { Text(Brain.server.host() ?? "").foregroundStyle(.secondary) }
+            LabeledContent("This Mac") {
+                Text(model.connected ? "Connected" : "Not connected").foregroundStyle(.secondary)
+            }
+            if model.connected {
+                Button("Disconnect This Mac", role: .destructive) { Task { await model.signOut() } }
+                Text("Removes this Mac's key from your Brain. The widget stops updating until you sign in again.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            Text("Add the widget: right-click the desktop, choose Edit Widgets, and search for Brain.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+        .frame(width: 440)
+        .padding(.vertical, 8)
+    }
+}

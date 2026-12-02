@@ -1,0 +1,1699 @@
+// Brain dashboard. Talks only to /api on the local dashboard server (serve.py), which adds the
+// Brain's key. Every memory is untrusted text: it is only ever put on the page with textContent.
+
+import { createMap } from './map.js'
+import { createSound } from './sound.js'
+
+// '/api', or '/demo/api' when the page is served under a path (the public demo).
+const API_ROOT = new URL('api', new URL('.', location.href)).pathname
+
+const $ = (id) => document.getElementById(id)
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches
+const REFRESH_MS = 45_000
+
+// Topic colours. Unknown topics get a steady colour from their name.
+// Fluorescent-protein hues (as in "Brainbow" microscopy), so the neurons look really lit.
+const PALETTE = {
+  person: '#ff5fa8', project: '#5b8cff', cars: '#ff9a3c', preference: '#a77bff', tennis: '#b6ff3c',
+  sport: '#4dff8f', tech: '#2ff0d8', identity: '#ffd84a', school: '#3fd6ff', music: '#ff4f6d',
+  health: '#6bff6b', family: '#f39bff', work: '#8fb8ff', money: '#ffe94a', goal: '#ff8a7a',
+  career: '#9da8ff', test: '#94a3b8', general: '#cfd8e6', hobby: '#ffb25c',
+}
+function colorOf(cat) {
+  if (PALETTE[cat]) return PALETTE[cat]
+  let h = 0
+  for (const ch of cat) h = (h * 31 + ch.codePointAt(0)) % 360
+  return hslToHex(h, 85, 70)
+}
+
+const state = {
+  memories: [],
+  byId: new Map(),
+  links: [],
+  topic: null,
+  query: '',
+  results: null,      // Map id -> score while a search is showing
+  sort: 'recent',
+  selected: null,
+  editing: null,
+  loaded: false,
+  busy: false,
+}
+
+// ---------------------------------------------------------------------------------------------
+// API
+
+async function api(path, { method = 'GET', body } = {}) {
+  const headers = { 'X-Brain-Dashboard': '1', Accept: 'application/json' }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const res = await fetch(API_ROOT + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: 'no-store',
+    credentials: 'same-origin',
+  })
+  let data = null
+  if (res.status !== 204) {
+    try { data = await res.json() } catch { data = null }
+  }
+  if (res.status === 401 && data?.error === 'signed_out' && !path.startsWith('/log')) showGate()
+  return { ok: res.ok, status: res.status, data }
+}
+
+function isMemory(m) {
+  return m && Number.isInteger(m.id) && typeof m.content === 'string' && typeof m.category === 'string' &&
+    typeof m.source === 'string' && Number.isFinite(m.x) && Number.isFinite(m.y)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Map
+
+const tip = $('tip')
+const sound = createSound()
+// ?embed: the Mac app shows only the map and draws its own lists, search and panels around it.
+const EMBED = new URLSearchParams(location.search).has('embed')
+document.documentElement.classList.toggle('embed', EMBED)
+const toApp = (msg) => { try { window.webkit?.messageHandlers?.brain?.postMessage(msg) } catch { /* not in the app */ } }
+const mapOpts = {
+  reducedMotion,
+  // The part of the window the glass panels leave open (the 3D network centres itself in it).
+  insets() {
+    if (EMBED) return { left: 0, right: 0, top: 0, bottom: 0 }
+    if (matchMedia('(max-width: 860px)').matches) return { left: 0, right: 0, top: 0, bottom: 56 }
+    const r = document.querySelector('.rail').getBoundingClientRect()
+    const p = document.querySelector('.panel').getBoundingClientRect()
+    return { left: r.right, right: innerWidth - p.left, top: 84, bottom: 84 }
+  },
+  onEvent: (type, info) => sound.play(type, info),
+  onHover(h) {
+    if (!h) { tip.hidden = true; return }
+    const m = state.byId.get(h.id)
+    if (!m) return
+    $('tip-cat').textContent = m.category
+    $('tip-text').textContent = m.content
+    tip.style.setProperty('--c', colorOf(m.category))
+    tip.hidden = false
+    const box = tip.parentElement.getBoundingClientRect()
+    const tw = tip.offsetWidth, th = tip.offsetHeight
+    let x = h.x + 16, y = h.y + 16
+    if (x + tw > box.width - 12) x = h.x - tw - 16
+    if (y + th > box.height - 12) y = h.y - th - 16
+    tip.style.setProperty('--tx', `${Math.max(8, x)}px`)
+    tip.style.setProperty('--ty', `${Math.max(8, y)}px`)
+    tip.style.transform = `translate(${Math.max(8, x)}px, ${Math.max(8, y)}px)`
+  },
+  onSelect(id) {
+    if (EMBED) toApp({ type: 'select', id })
+    if (id === null) return select(null)
+    revealInList(id)
+    select(id, { scroll: true })
+  },
+}
+// The 3D neural network when the browser can draw it (and ?flat isn't asked for); the flat
+// canvas map otherwise. Both answer the same calls.
+const neural = new URLSearchParams(location.search).has('flat') ? null : await import('./neural.js').catch((e) => { console.warn('3D map unavailable, using the flat map:', e); return null })
+const in3d = !!neural?.webglOk()
+const map = in3d ? neural.createNeural($('map'), mapOpts) : createMap($('map'), mapOpts)
+document.documentElement.classList.toggle('is-3d', in3d)
+$('zoom-in').addEventListener('click', () => map.zoomBy(1.4))
+$('zoom-out').addEventListener('click', () => map.zoomBy(1 / 1.4))
+$('zoom-reset').addEventListener('click', () => map.resetView())
+
+// The Mac app steers the map through these (it sends ids, topics and search text, never markup).
+if (EMBED) {
+  window.brainEmbed = {
+    select(id) { select(Number.isInteger(id) && state.byId.has(id) ? id : null) },
+    topic(cat) { setTopic(typeof cat === 'string' && cat ? cat : null) },
+    search(q) { typeof q === 'string' && q.trim() ? runSearch(q) : clearSearch() },
+    reload() { return load({ quiet: true }) },
+    zoom(f) { if (Number.isFinite(f) && f > 0) map.zoomBy(f) },
+    reset() { map.resetView() },
+    depth() { $('galaxy-btn').click() },
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loading
+
+let loadSeq = 0
+
+async function load({ bornIds = [], flashId = null, quiet = false, bornDelay = 0 } = {}) {
+  const seq = ++loadSeq
+  let r
+  try {
+    r = await api('/memories')
+  } catch {
+    if (!quiet) showBanner("Can't reach the Brain dashboard. Check your connection, then retry.")
+    return false
+  }
+  if (seq !== loadSeq) return false
+  if (!r.ok || !Array.isArray(r.data?.memories)) {
+    if (quiet) return false
+    if (r.status === 502) showBanner("Can't reach your Brain. Check your internet connection, then retry.")
+    else if (r.status === 404) showBanner("Your Brain doesn't have the dashboard routes yet. Deploy the updated function, then retry.")
+    else showBanner('Your Brain sent back something unexpected. Retry in a moment.')
+    return false
+  }
+  hideBanner()
+
+  const before = new Set(state.byId.keys())
+  state.memories = r.data.memories.filter(isMemory)
+  state.byId = new Map(state.memories.map((m) => [m.id, m]))
+  state.links = (Array.isArray(r.data.links) ? r.data.links : []).filter(
+    (l) => Array.isArray(l) && state.byId.has(l[0]) && state.byId.has(l[1]) && Number.isFinite(l[2]),
+  )
+  $('demo-badge').hidden = !r.data.demo
+  if (state.selected !== null && !state.byId.has(state.selected)) state.selected = null
+  if (state.topic !== null && !state.memories.some((m) => m.category === state.topic)) setTopic(null, { render: false })
+
+  // Memories saved elsewhere (Claude, ChatGPT) since the last look get a birth on the map.
+  const arrived = state.loaded ? state.memories.filter((m) => !before.has(m.id)).map((m) => m.id) : []
+  const born = [...new Set([...bornIds, ...arrived])]
+  map.setData(state.memories, state.links, colorOf, { bornId: born[0] ?? null, bornDelay: bornIds.length ? bornDelay : 0 })
+  for (const id of born.slice(1)) map.burst(id)
+  map.setSelected(state.selected)
+
+  const first = !state.loaded
+  state.loaded = true
+  if (EMBED) toApp({ type: 'loaded', count: state.memories.length })
+  renderStats(first)
+  renderChips()
+  if (state.editing === null) renderList({ enter: first })
+  if (flashId !== null) flash(flashId)
+  if (quiet && arrived.length && !bornIds.length) {
+    const m = state.byId.get(arrived[0])
+    toast(arrived.length === 1 ? `New memory from ${m.source}` : `${arrived.length} new memories`, {
+      action: 'Show',
+      onAction: () => { revealInList(m.id); select(m.id, { scroll: true }) },
+    })
+  }
+  return true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Header stats
+
+function renderStats(animate) {
+  const topics = new Set(state.memories.map((m) => m.category)).size
+  countTo($('stat-count'), state.memories.length, animate)
+  countTo($('stat-topics'), topics, animate)
+  countTo($('stat-links'), state.links.length, animate)
+}
+
+function countTo(el, value, animate) {
+  const from = Number(el.textContent) || 0
+  if (!animate || reducedMotion || from === value) { el.textContent = String(value); return }
+  const t0 = performance.now()
+  const step = (t) => {
+    const k = Math.min(1, (t - t0) / 900)
+    el.textContent = String(Math.round(from + (value - from) * (1 - Math.pow(1 - k, 3))))
+    if (k < 1) requestAnimationFrame(step)
+  }
+  requestAnimationFrame(step)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Topic chips
+
+function topicCounts() {
+  const counts = new Map()
+  for (const m of state.memories) counts.set(m.category, (counts.get(m.category) ?? 0) + 1)
+  return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+}
+
+function renderChips() {
+  const box = $('chips')
+  box.replaceChildren(
+    chip('All', state.memories.length, null, state.topic === null),
+    ...topicCounts().map(([cat, n]) => chip(cat, n, cat, state.topic === cat)),
+  )
+}
+
+function chip(label, n, cat, pressed) {
+  const b = document.createElement('button')
+  b.type = 'button'
+  b.className = 'chip'
+  b.setAttribute('aria-pressed', String(pressed))
+  if (cat !== null) {
+    b.style.setProperty('--c', colorOf(cat))
+    const dot = document.createElement('span')
+    dot.className = 'chip__dot'
+    b.append(dot)
+  }
+  const name = document.createElement('span')
+  name.textContent = label
+  const count = document.createElement('span')
+  count.className = 'chip__n'
+  count.textContent = String(n)
+  b.append(name, count)
+  b.addEventListener('click', () => setTopic(state.topic === cat ? null : cat))
+  return b
+}
+
+function setTopic(cat, { render = true } = {}) {
+  state.topic = cat
+  map.setTopic(cat)
+  if (render) { renderChips(); renderList({ enter: true }) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// List
+
+const fmtDay = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
+const fmtYear = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+
+function when(iso) {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const mins = (Date.now() - d.getTime()) / 60000
+  if (mins < 1) return 'just now'
+  if (mins < 60) return rtf.format(-Math.round(mins), 'minute')
+  if (mins < 60 * 24) return rtf.format(-Math.round(mins / 60), 'hour')
+  if (mins < 60 * 24 * 7) return rtf.format(-Math.round(mins / 1440), 'day')
+  return (d.getFullYear() === new Date().getFullYear() ? fmtDay : fmtYear).format(d)
+}
+
+function visibleMemories() {
+  let items = state.memories
+  if (state.results !== null) {
+    items = items.filter((m) => state.results.has(m.id)).sort((a, b) => state.results.get(b.id) - state.results.get(a.id))
+  } else if (state.sort === 'oldest') {
+    items = [...items].sort((a, b) => a.created_at.localeCompare(b.created_at))
+  } else if (state.sort === 'topic') {
+    items = [...items].sort((a, b) => a.category.localeCompare(b.category) || b.updated_at.localeCompare(a.updated_at))
+  }
+  if (state.topic !== null) items = items.filter((m) => m.category === state.topic)
+  return items
+}
+
+function renderList({ enter = false } = {}) {
+  const list = $('list')
+  const items = visibleMemories()
+  list.classList.toggle('is-entering', enter && !reducedMotion)
+  list.replaceChildren(...items.map((m, i) => card(m, i)))
+
+  const empty = $('empty')
+  empty.hidden = items.length > 0
+  if (items.length === 0) {
+    if (state.memories.length === 0) {
+      $('empty-title').textContent = 'Your Brain is empty'
+      $('empty-text').textContent = 'Press Remember to add the first fact, or tell Claude or ChatGPT something about you.'
+    } else if (state.results !== null) {
+      $('empty-title').textContent = 'Nothing matches'
+      $('empty-text').textContent = 'Try other words, or clear the search.'
+    } else {
+      $('empty-title').textContent = 'Nothing in this topic'
+      $('empty-text').textContent = 'Pick All to see every memory.'
+    }
+  }
+
+  const line = $('resultline')
+  if (state.results !== null) {
+    const n = items.length
+    line.textContent = n === 0 ? `No memories match “${state.query}”.` : `${n} ${n === 1 ? 'memory matches' : 'memories match'} “${state.query}”, closest first.`
+  } else {
+    line.textContent = ''
+  }
+}
+
+function card(m, i) {
+  const li = document.createElement('li')
+  li.className = 'card'
+  li.dataset.id = String(m.id)
+  li.style.setProperty('--c', colorOf(m.category))
+  li.style.setProperty('--i', String(i))
+  const isSelected = m.id === state.selected
+  if (isSelected) li.classList.add('is-selected')
+
+  const hit = document.createElement('button')
+  hit.type = 'button'
+  hit.className = 'card__select'
+  hit.setAttribute('aria-expanded', String(m.id === state.selected))
+
+  const top = span('card__top')
+  const cat = span('card__cat', m.category)
+  top.append(cat)
+  if (state.results?.has(m.id)) {
+    const score = state.results.get(m.id)
+    const pct = Math.round(Math.max(0, Math.min(1, (score - 0.75) / 0.25)) * 100)
+    const s = span('card__score')
+    const meter = span('meter')
+    const fill = document.createElement('i')
+    fill.style.setProperty('--v', String(pct / 100))
+    meter.append(fill)
+    s.append(meter, document.createTextNode(`${pct}%`))
+    s.setAttribute('aria-label', `${pct} percent match`)
+    top.append(s)
+  }
+
+  const text = span('card__text', m.content)
+  const meta = span('card__meta')
+  meta.append(span('', `#${m.id}`), span('', m.source), span('', when(m.updated_at)))
+  hit.append(top, text, meta)
+  hit.addEventListener('click', () => select(state.selected === m.id ? null : m.id))
+  li.append(hit)
+
+  const actions = document.createElement('div')
+  actions.className = 'card__actions'
+  const edit = button('Edit', 'btn btn--ghost btn--small', () => startEdit(m.id))
+  const forget = button('Forget', 'btn btn--danger btn--small', () => armForget(forget, m.id))
+  actions.append(edit, forget)
+  li.append(actions)
+  if (isSelected) {
+    const rel = related(m.id)
+    if (rel) li.append(rel)
+  }
+  return li
+}
+
+function span(cls, text) {
+  const s = document.createElement('span')
+  if (cls) s.className = cls
+  if (text !== undefined) s.textContent = text
+  return s
+}
+
+function button(label, cls, onClick) {
+  const b = document.createElement('button')
+  b.type = 'button'
+  b.className = cls
+  b.textContent = label
+  b.addEventListener('click', onClick)
+  return b
+}
+
+function cardEl(id) {
+  return $('list').querySelector(`.card[data-id="${CSS.escape(String(id))}"]`)
+}
+
+function select(id, { scroll = false } = {}) {
+  if (state.editing !== null && state.editing !== id) cancelEdit()
+  state.selected = id
+  map.setSelected(id)
+  if (id !== null) map.centerOn(id)
+  for (const el of $('list').querySelectorAll('.card')) {
+    const on = Number(el.dataset.id) === id
+    el.classList.toggle('is-selected', on)
+    el.querySelector('.card__select')?.setAttribute('aria-expanded', String(on))
+    el.querySelector('.related')?.remove()
+    if (on) {
+      const rel = related(id)
+      if (rel) el.append(rel)
+    }
+  }
+  if (id !== null && scroll) {
+    const el = cardEl(id)
+    el?.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' })
+    el?.querySelector('.card__select')?.focus({ preventScroll: true })
+  }
+}
+
+/** The memories closest in meaning to this one (the map's lines), as buttons that jump to them. */
+function related(id) {
+  const near = state.links
+    .filter((l) => l[0] === id || l[1] === id)
+    .map((l) => [l[0] === id ? l[1] : l[0], l[2]])
+    .filter(([other]) => state.byId.has(other))
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+  if (!near.length) return null
+  const box = document.createElement('div')
+  box.className = 'related'
+  box.append(Object.assign(document.createElement('p'), { className: 'related__title', textContent: 'Connected memories' }))
+  for (const [other, sim] of near) {
+    const m = state.byId.get(other)
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'related__item'
+    b.style.setProperty('--c', colorOf(m.category))
+    b.append(span('related__dot'), span('related__text', m.content), span('related__sim', `${Math.round(sim * 100)}%`))
+    b.setAttribute('aria-label', `${m.content} (${m.category})`)
+    b.addEventListener('click', (e) => {
+      e.stopPropagation()
+      revealInList(other)
+      select(other, { scroll: true })
+      map.burst(other)
+    })
+    box.append(b)
+  }
+  return box
+}
+
+/** Makes sure a memory's card is in the list (clears a filter or search that hides it). */
+function revealInList(id) {
+  if (cardEl(id)) return
+  const m = state.byId.get(id)
+  if (!m) return
+  if (state.results !== null && !state.results.has(id)) clearSearch({ render: false })
+  if (state.topic !== null && state.topic !== m.category) setTopic(null, { render: false })
+  renderChips()
+  renderList()
+}
+
+function flash(id) {
+  const el = cardEl(id)
+  if (!el) return
+  el.classList.remove('is-flash')
+  void el.offsetWidth
+  el.classList.add('is-flash')
+  el.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Edit
+
+function startEdit(id) {
+  const m = state.byId.get(id)
+  const el = cardEl(id)
+  if (!m || !el) return
+  state.editing = id
+  const form = document.createElement('form')
+  form.className = 'edit'
+  const label = document.createElement('label')
+  label.className = 'sr-only'
+  label.textContent = 'Memory text'
+  const area = document.createElement('textarea')
+  area.rows = 3
+  area.maxLength = 2000
+  area.required = true
+  area.value = m.content
+  area.id = `edit-${id}`
+  label.htmlFor = area.id
+  const catLabel = document.createElement('label')
+  catLabel.className = 'sr-only'
+  catLabel.textContent = 'Topic'
+  const cat = document.createElement('input')
+  cat.className = 'input'
+  cat.maxLength = 40
+  cat.value = m.category
+  cat.id = `edit-cat-${id}`
+  cat.pattern = '[A-Za-z0-9 _\\-]+'
+  cat.setAttribute('list', 'topic-list')
+  catLabel.htmlFor = cat.id
+  const err = document.createElement('p')
+  err.className = 'sheet__error'
+  err.setAttribute('role', 'alert')
+  const row = document.createElement('div')
+  row.className = 'card__actions'
+  row.style.display = 'flex'
+  const cancel = button('Cancel', 'btn btn--ghost btn--small', cancelEdit)
+  const save = document.createElement('button')
+  save.type = 'submit'
+  save.className = 'btn btn--primary btn--small'
+  save.textContent = 'Save Changes'
+  row.append(cancel, save)
+  form.append(label, area, catLabel, cat, err, row)
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const content = area.value.trim()
+    const category = cat.value.trim().toLowerCase()
+    if (!content) { err.textContent = 'Write something first.'; return }
+    if (!/^[\p{L}\p{N} _-]{1,40}$/u.test(category)) { err.textContent = 'Use letters, numbers, spaces or dashes for the topic.'; return }
+    const patch = {}
+    if (content !== m.content) patch.content = content
+    if (category !== m.category) patch.category = category
+    if (!Object.keys(patch).length) { cancelEdit(); return }
+    save.disabled = true
+    save.textContent = 'Saving…'
+    const r = await api(`/memories/${id}`, { method: 'PATCH', body: patch }).catch(() => null)
+    if (!r?.ok) {
+      save.disabled = false
+      save.textContent = 'Save Changes'
+      err.textContent = r?.status === 404 ? 'This memory was forgotten somewhere else.' : "Couldn't save. Check your connection and try again."
+      return
+    }
+    state.editing = null
+    toast(`Updated #${id}`)
+    await load({ flashId: id })
+    map.burst(id)
+    select(id)
+  })
+  form.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); form.requestSubmit() }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelEdit() }
+  })
+  el.querySelector('.card__select').hidden = true
+  el.querySelector('.card__actions').hidden = true
+  el.append(form)
+  area.focus()
+  area.setSelectionRange(area.value.length, area.value.length)
+}
+
+function cancelEdit() {
+  const id = state.editing
+  state.editing = null
+  renderList()
+  if (id !== null) {
+    select(id)
+    cardEl(id)?.querySelector('.card__select')?.focus()
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Forget (two taps, then Undo)
+
+function armForget(btn, id) {
+  if (!btn.classList.contains('is-armed')) {
+    btn.classList.add('is-armed')
+    btn.textContent = 'Tap Again to Forget'
+    clearTimeout(btn._t)
+    btn._t = setTimeout(() => { btn.classList.remove('is-armed'); btn.textContent = 'Forget' }, 3000)
+    return
+  }
+  clearTimeout(btn._t)
+  forget(id)
+}
+
+async function forget(id) {
+  const m = state.byId.get(id)
+  if (!m) return
+  const el = cardEl(id)
+  el?.classList.add('is-leaving')
+  map.vanish(id)
+  const r = await api(`/memories/${id}`, { method: 'DELETE' }).catch(() => null)
+  if (!r || (!r.ok && r.status !== 404)) {
+    el?.classList.remove('is-leaving')
+    toast("Couldn't forget it. Check your connection and try again.", { error: true })
+    return
+  }
+  state.selected = null
+  await load()
+  toast(`Forgot #${id}`, {
+    action: 'Undo',
+    ms: 7000,
+    onAction: async () => {
+      const back = await api('/memories', { method: 'POST', body: { content: m.content, category: m.category } }).catch(() => null)
+      if (back?.status === 201) {
+        await load({ bornIds: [back.data.id], flashId: back.data.id })
+        toast(`Brought it back as #${back.data.id}`)
+      } else {
+        toast("Couldn't bring it back. Add it again with Remember.", { error: true })
+      }
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search
+
+const searchForm = $('search-form')
+const searchInput = $('search')
+let searchTimer = 0
+let searchSeq = 0
+
+async function runSearch(q) {
+  const seq = ++searchSeq
+  state.query = q
+  if (!q.trim()) { clearSearch(); return }
+  searchForm.classList.add('is-busy')
+  const r = await api(`/search?q=${encodeURIComponent(q)}`).catch(() => null)
+  if (seq !== searchSeq) return
+  searchForm.classList.remove('is-busy')
+  if (!r?.ok || !Array.isArray(r.data?.results)) {
+    toast("Search didn't work. Check your connection and try again.", { error: true })
+    return
+  }
+  state.results = new Map(
+    r.data.results.filter((x) => state.byId.has(x.id) && Number.isFinite(x.score)).map((x) => [x.id, x.score]),
+  )
+  map.setMatches(state.results)
+  if (state.results.size) sound.play('sweep')
+  renderList({ enter: true })
+}
+
+function clearSearch({ render = true } = {}) {
+  searchSeq++
+  searchForm.classList.remove('is-busy')
+  state.query = ''
+  state.results = null
+  searchInput.value = ''
+  map.setMatches(null)
+  if (render) renderList({ enter: true })
+}
+
+searchInput.addEventListener('input', () => {
+  clearTimeout(searchTimer)
+  const q = searchInput.value
+  if (!q.trim()) { clearSearch(); return }
+  searchTimer = setTimeout(() => runSearch(q), 350)
+})
+searchForm.addEventListener('submit', (e) => {
+  e.preventDefault()
+  clearTimeout(searchTimer)
+  runSearch(searchInput.value)
+})
+searchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); clearSearch(); searchInput.blur() }
+})
+
+$('sort').addEventListener('change', (e) => {
+  state.sort = e.target.value
+  renderList({ enter: true })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Compose
+
+const compose = $('compose')
+const composeText = $('compose-text')
+const composeCat = $('compose-cat')
+const composeErr = $('compose-error')
+const composeSave = $('compose-save')
+let composeTopic = null
+
+function openCompose() {
+  composeText.value = ''
+  composeCat.value = ''
+  composeErr.replaceChildren()
+  composeTopic = null
+  $('compose-count').textContent = '0 / 2000'
+  renderComposeTopics()
+  compose.showModal()
+  composeText.focus()
+}
+
+function renderComposeTopics() {
+  const box = $('compose-cats')
+  const tops = topicCounts().slice(0, 10).map(([c]) => c)
+  for (const c of ['preference', 'identity', 'project', 'person', 'goal']) if (!tops.includes(c)) tops.push(c)
+  box.replaceChildren(...tops.map((c) => {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'chip'
+    b.setAttribute('role', 'radio')
+    b.setAttribute('aria-checked', String(composeTopic === c && !composeCat.value))
+    b.style.setProperty('--c', colorOf(c))
+    const dot = span('chip__dot')
+    b.append(dot, span('', c))
+    b.addEventListener('click', () => {
+      composeTopic = composeTopic === c ? null : c
+      composeCat.value = ''
+      renderComposeTopics()
+    })
+    return b
+  }))
+}
+
+composeText.addEventListener('input', () => {
+  $('compose-count').textContent = `${composeText.value.length} / 2000`
+})
+composeCat.addEventListener('input', () => {
+  if (composeCat.value) { composeTopic = null; renderComposeTopics() }
+})
+composeText.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); composeSave.click() }
+})
+
+$('compose-form').addEventListener('submit', async (e) => {
+  if (e.submitter?.value !== 'save') return
+  e.preventDefault()
+  const content = composeText.value.trim()
+  const category = (composeCat.value.trim() || composeTopic || 'general').toLowerCase()
+  composeErr.replaceChildren()
+  if (!content) { composeErr.textContent = 'Write the memory first.'; composeText.focus(); return }
+  if (!/^[\p{L}\p{N} _-]{1,40}$/u.test(category)) {
+    composeErr.textContent = 'Use letters, numbers, spaces or dashes for the topic.'
+    composeCat.focus()
+    return
+  }
+  composeSave.disabled = true
+  composeSave.textContent = 'Saving…'
+  const r = await api('/memories', { method: 'POST', body: { content, category } }).catch(() => null)
+  composeSave.disabled = false
+  composeSave.textContent = 'Save Memory'
+  if (r?.status === 201 && Number.isInteger(r.data?.id)) {
+    const from = composeSave.getBoundingClientRect()
+    compose.close()
+    const id = r.data.id
+    if (state.results !== null) clearSearch({ render: false })
+    if (state.topic !== null && state.topic !== category) setTopic(null, { render: false })
+    await load({ bornIds: [id], flashId: id, bornDelay: COMET_MS })
+    toast(`Remembered as #${id}`)
+    // The new memory flies from the Save button to its place on the map, and lands there.
+    map.centerOn(id)
+    await comet(from, id, colorOf(category))
+    if (state.byId.has(id)) select(id, { scroll: true })
+    return
+  }
+  if (r?.status === 409 && Number.isInteger(r.data?.id)) {
+    const dupeId = r.data.id
+    composeErr.textContent = `Already remembered as #${dupeId}: “${String(r.data.content ?? '')}”. `
+    const show = button('Show It', 'btn btn--ghost btn--small', () => {
+      compose.close()
+      revealInList(dupeId)
+      select(dupeId, { scroll: true })
+      map.burst(dupeId)
+    })
+    composeErr.append(show)
+    return
+  }
+  composeErr.textContent = r?.status === 400
+    ? String(r.data?.message ?? 'That memory isn’t valid.')
+    : "Couldn't save. Check your connection and try again."
+})
+
+$('new-btn').addEventListener('click', openCompose)
+
+const COMET_MS = 760
+
+/** A glowing point that flies along a curve from a rectangle to a memory's place on the map. */
+function comet(fromRect, id, color) {
+  const p = map.homeOf(id)
+  if (reducedMotion || !p || !fromRect.width) return Promise.resolve()
+  const box = $('map').getBoundingClientRect()
+  const x1 = box.left + p.x, y1 = box.top + p.y
+  if (x1 < box.left || y1 < box.top || x1 > box.right || y1 > box.bottom || y1 < 0 || y1 > innerHeight) return Promise.resolve()
+  const x0 = fromRect.left + fromRect.width / 2, y0 = fromRect.top + fromRect.height / 2
+  const dx = x1 - x0, dy = y1 - y0
+  const bend = dx < 0 ? -0.28 : 0.28
+  const cx = (x0 + x1) / 2 - dy * bend, cy = (y0 + y1) / 2 + dx * bend
+  const path = []
+  for (let i = 0; i <= 24; i++) {
+    const k = i / 24, u = 1 - k
+    path.push({ k, x: u * u * x0 + 2 * u * k * cx + k * k * x1, y: u * u * y0 + 2 * u * k * cy + k * k * y1 })
+  }
+  const parts = [0, 1, 2, 3, 4].map((i) => {
+    const el = document.createElement('div')
+    el.className = i ? 'comet comet--trail' : 'comet'
+    el.style.setProperty('--c', color)
+    el.setAttribute('aria-hidden', 'true')
+    document.body.append(el)
+    const peak = i ? 0.6 - i * 0.11 : 1
+    const frames = path.map(({ k, x, y }) => ({
+      transform: `translate(${x}px, ${y}px) scale(${1.5 - k * 0.9})`,
+      opacity: peak * Math.min(1, k / 0.08) * (i ? 1 - k * 0.4 : 1),
+    }))
+    const anim = el.animate(frames, { duration: COMET_MS, delay: i * 28, easing: 'cubic-bezier(0.45, 0, 0.2, 1)', fill: 'both' })
+    return anim.finished.catch(() => {}).finally(() => el.remove())
+  })
+  return parts[0]
+}
+
+// Pointing at a card lights its memory on the map, and a soft light follows the pointer.
+const listEl = $('list')
+listEl.addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'mouse') return
+  const c = e.target instanceof Element ? e.target.closest('.card') : null
+  if (c) {
+    const r = c.getBoundingClientRect()
+    c.style.setProperty('--mx', `${e.clientX - r.left}px`)
+    c.style.setProperty('--my', `${e.clientY - r.top}px`)
+  }
+  map.peek(c ? Number(c.dataset.id) : null)
+})
+listEl.addEventListener('pointerleave', () => map.peek(null))
+
+// ---------------------------------------------------------------------------------------------
+// Banner, toasts, keys
+
+function showBanner(text) {
+  $('banner-text').textContent = text
+  $('banner').hidden = false
+  if (!state.loaded) {
+    $('list').replaceChildren()
+    $('empty').hidden = true
+  }
+}
+function hideBanner() { $('banner').hidden = true }
+$('banner-retry').addEventListener('click', () => load())
+
+function toast(text, { action, onAction, error = false, ms = 3500 } = {}) {
+  const box = $('toasts')
+  const el = document.createElement('div')
+  el.className = 'toast' + (error ? ' toast--error' : '')
+  el.append(span('toast__dot'), span('', text))
+  let done = false
+  const close = () => {
+    if (done) return
+    done = true
+    el.classList.add('is-out')
+    setTimeout(() => el.remove(), reducedMotion ? 0 : 260)
+  }
+  if (action) {
+    el.append(button(action, 'btn btn--ghost btn--small', () => { close(); onAction() }))
+  }
+  box.append(el)
+  while (box.children.length > 3) box.firstElementChild.remove()
+  setTimeout(close, ms)
+}
+
+document.addEventListener('keydown', (e) => {
+  const typing = e.target instanceof HTMLElement && e.target.closest('input, textarea, select, [contenteditable="true"]')
+  if (compose.open || settings.open || !gate.hidden || e.metaKey || e.ctrlKey || e.altKey) return
+  if (e.key === '/' && !typing) { e.preventDefault(); searchInput.focus() }
+  else if (e.key.toLowerCase() === 'n' && !typing) { e.preventDefault(); openCompose() }
+  else if (e.key === 'Escape' && !typing) {
+    if (state.selected !== null) select(null)
+    else if (state.results !== null) clearSearch()
+    else if (state.topic !== null) setTopic(null)
+  }
+})
+
+// A topic list for the edit field's suggestions.
+const datalist = document.createElement('datalist')
+datalist.id = 'topic-list'
+document.body.append(datalist)
+const fillTopics = () => datalist.replaceChildren(...topicCounts().map(([c]) => Object.assign(document.createElement('option'), { value: c })))
+
+// ---------------------------------------------------------------------------------------------
+// Start
+
+// ---------------------------------------------------------------------------------------------
+// Sign-in gate (only when the server asks for a password)
+
+const gate = $('gate')
+const gateForm = $('gate-form')
+const gatePass = $('gate-password')
+const gateErr = $('gate-error')
+const gateBtn = $('gate-btn')
+let stopSky = null
+let signedIn = false
+
+function showGate() {
+  if (!gate.hidden) return
+  signedIn = false
+  if (compose.open) compose.close()
+  state.loaded = false
+  state.memories = []
+  state.byId = new Map()
+  state.links = []
+  state.selected = null
+  state.editing = null
+  map.clear()
+  resetClaudeViews()
+  $('list').replaceChildren()
+  $('toasts').replaceChildren()
+  hideBanner()
+  gate.hidden = false
+  gate.classList.remove('is-leaving', 'is-unlocking')
+  document.querySelector('.top').inert = true
+  document.querySelector('.layout').inert = true
+  gateErr.textContent = ''
+  gatePass.value = ''
+  stopSky = sky($('gate-sky'))
+  gatePass.focus()
+}
+
+function hideGate() {
+  document.querySelector('.top').inert = false
+  document.querySelector('.layout').inert = false
+  const done = () => { gate.hidden = true; stopSky?.(); stopSky = null }
+  if (reducedMotion) return done()
+  gate.classList.add('is-unlocking', 'is-leaving')
+  setTimeout(done, 520)
+}
+
+gateForm.addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const password = gatePass.value
+  if (!password) return
+  gateBtn.disabled = true
+  gateBtn.textContent = 'Checking…'
+  gateErr.textContent = ''
+  const r = await api('/login', { method: 'POST', body: { password } }).catch(() => null)
+  gateBtn.disabled = false
+  gateBtn.textContent = 'Unlock'
+  if (r?.status === 204) {
+    signedIn = true
+    hideGate()
+    start()
+    return
+  }
+  const card = gateForm
+  card.classList.remove('is-shake')
+  void card.offsetWidth
+  card.classList.add('is-shake')
+  if (r?.status === 401) gateErr.textContent = 'That password isn’t right. Try again.'
+  else if (r?.status === 429) {
+    const mins = Math.ceil((Number(r.data?.retryAfter) || 900) / 60)
+    gateErr.textContent = `Too many tries. Wait ${mins} minute${mins === 1 ? '' : 's'}, then try again.`
+  } else gateErr.textContent = 'Couldn’t reach the Brain. Check your connection and try again.'
+  gatePass.select()
+})
+
+$('signout-btn').addEventListener('click', async () => {
+  await api('/logout', { method: 'POST' }).catch(() => null)
+  showGate()
+})
+
+/** The sign-in backdrop: slow drifting points joined when near. Still under reduced motion. */
+function sky(canvas) {
+  const ctx = canvas.getContext('2d')
+  const pts = Array.from({ length: 70 }, (_, i) => ({
+    x: Math.random(), y: Math.random(), vx: (Math.random() - 0.5) * 0.00012, vy: (Math.random() - 0.5) * 0.00012,
+    c: Object.values(PALETTE)[i % 8],
+  }))
+  let raf = 0, alive = true
+  const draw = () => {
+    const dpr = Math.min(devicePixelRatio || 1, 2)
+    const w = canvas.clientWidth, h = canvas.clientHeight
+    if (canvas.width !== Math.round(w * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr) }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, w, h)
+    for (const p of pts) {
+      if (!reducedMotion) { p.x = (p.x + p.vx + 1) % 1; p.y = (p.y + p.vy + 1) % 1 }
+    }
+    ctx.lineWidth = 1
+    for (let i = 0; i < pts.length; i++) {
+      for (let j = i + 1; j < pts.length; j++) {
+        const dx = (pts[i].x - pts[j].x) * w, dy = (pts[i].y - pts[j].y) * h
+        const d = Math.hypot(dx, dy)
+        if (d < 130) {
+          ctx.strokeStyle = `rgba(160, 150, 255, ${(1 - d / 130) * 0.16})`
+          ctx.beginPath(); ctx.moveTo(pts[i].x * w, pts[i].y * h); ctx.lineTo(pts[j].x * w, pts[j].y * h); ctx.stroke()
+        }
+      }
+    }
+    for (const p of pts) {
+      ctx.fillStyle = p.c
+      ctx.globalAlpha = 0.7
+      ctx.beginPath(); ctx.arc(p.x * w, p.y * h, 1.8, 0, Math.PI * 2); ctx.fill()
+      ctx.globalAlpha = 1
+    }
+    if (alive && !reducedMotion) raf = requestAnimationFrame(draw)
+  }
+  draw()
+  const onResize = () => { if (reducedMotion) draw() }
+  addEventListener('resize', onResize)
+  return () => { alive = false; cancelAnimationFrame(raf); removeEventListener('resize', onResize) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Start
+
+function start() {
+  refreshClaude()
+  $('list').replaceChildren(...Array.from({ length: 6 }, () => Object.assign(document.createElement('li'), { className: 'skeleton' })))
+  load().then(fillTopics)
+}
+
+;(async () => {
+  let s = null
+  try { s = await api('/session') } catch { s = null }
+  $('signout-btn').hidden = !s?.data?.passwordRequired
+  $('set-signout-row').hidden = !s?.data?.passwordRequired
+  if (s?.data && !s.data.authed) { showGate(); return }
+  signedIn = true
+  start()
+})()
+
+setInterval(() => {
+  if (!signedIn || document.hidden || compose.open || state.editing !== null || !state.loaded) return
+  load({ quiet: true }).then(fillTopics)
+}, REFRESH_MS)
+document.addEventListener('visibilitychange', () => {
+  if (signedIn && !document.hidden && state.loaded && state.editing === null && !compose.open) load({ quiet: true }).then(fillTopics)
+})
+
+function hslToHex(h, s, l) {
+  s /= 100; l /= 100
+  const k = (n) => (n + h / 30) % 12
+  const a = s * Math.min(l, 1 - l)
+  const f = (n) => Math.round(255 * (l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1))))).toString(16).padStart(2, '0')
+  return `#${f(0)}${f(8)}${f(4)}`
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tabs: Memories, Ask, Tidy
+
+const TABS = ['memories', 'ask', 'tidy']
+let tab = 'memories'
+
+function showTab(name, { focus = false } = {}) {
+  if (name === tab) return
+  const was = tab
+  tab = name
+  TABS.forEach((t, i) => {
+    const btn = $(`tabbtn-${t}`)
+    const on = t === name
+    btn.setAttribute('aria-selected', String(on))
+    btn.tabIndex = on ? 0 : -1
+    $(`tab-${t}`).hidden = !on
+    if (on) document.querySelector('.tabs').style.setProperty('--tab', String(i))
+  })
+  if (was === 'ask' && state.results === null) map.setMatches(null)
+  if (name === 'ask' && askCited.size && state.results === null) map.setMatches(new Map([...askCited].map((id) => [id, 0.95])))
+  if (focus && name === 'ask' && !askInput.disabled) askInput.focus()
+}
+for (const t of TABS) $(`tabbtn-${t}`).addEventListener('click', () => showTab(t, { focus: true }))
+document.querySelector('.tabs').addEventListener('keydown', (e) => {
+  const fwd = e.key === 'ArrowRight' || e.key === 'ArrowDown', back = e.key === 'ArrowLeft' || e.key === 'ArrowUp'
+  if (!fwd && !back) return
+  e.preventDefault()
+  const next = TABS[(TABS.indexOf(tab) + (fwd ? 1 : TABS.length - 1)) % TABS.length]
+  showTab(next)
+  $(`tabbtn-${next}`).focus()
+})
+
+// ---------------------------------------------------------------------------------------------
+// Claude: shared
+
+let claudeInfo = null   // { on, left, demo } from /api/session
+
+async function refreshClaude() {
+  const r = await api('/session').catch(() => null)
+  claudeInfo = r?.data?.claude ?? null
+  renderClaudeState()
+}
+
+function renderClaudeState() {
+  const on = !!claudeInfo?.on
+  for (const id of ['tab-ask', 'tab-tidy']) {
+    const panel = $(id)
+    let note = panel.querySelector('.claude-off')
+    if (!on && !note) {
+      note = document.createElement('p')
+      note.className = 'claude-off'
+      note.textContent = 'Claude isn’t connected yet. Add your Claude API key on the server to turn this on.'
+      panel.prepend(note)
+    } else if (on && note) note.remove()
+  }
+  askInput.disabled = askSend.disabled = !on || askBusy
+  $('tidy-run').disabled = !on || tidyBusy
+  renderMeta()
+}
+
+function renderMeta() {
+  if (!claudeInfo?.on) { $('ask-meta').textContent = ''; return }
+  const left = claudeInfo.left
+  $('ask-meta').textContent = claudeInfo.demo
+    ? 'Demo stand-in: answers are canned and nothing is sent to Claude.'
+    : `Claude Opus 5.5 · ${left} ${left === 1 ? 'request' : 'requests'} left today`
+}
+
+function claudeErrorText(code) {
+  switch (code) {
+    case 'busy': return 'Claude is busy with another request. Try again in a moment.'
+    case 'daily_limit': {
+      const reset = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1))
+      return `You’ve used today’s Claude requests. They reset at ${reset.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`
+    }
+    case 'claude_off': return 'Claude isn’t connected yet. Add your Claude API key on the server to turn this on.'
+    case 'key': return 'Claude refused the API key. Check the key in the Anthropic Console, then update it on the server.'
+    case 'refused': return 'Claude declined to answer that one. Try asking another way.'
+    case 'unreachable': return 'Couldn’t reach Claude. Check your connection and try again.'
+    case 'signed_out': return 'You were signed out. Sign in again to continue.'
+    default: return 'Something went wrong asking Claude. Try again.'
+  }
+}
+
+/** POSTs and reads server-sent events. Returns null when it finished, or an error code. */
+async function streamApi(path, body, onEvent) {
+  let res
+  try {
+    res = await fetch(API_ROOT + path, {
+      method: 'POST',
+      headers: { 'X-Brain-Dashboard': '1', 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify(body),
+      cache: 'no-store',
+      credentials: 'same-origin',
+    })
+  } catch { return 'unreachable' }
+  if (!res.ok) {
+    let d = null
+    try { d = await res.json() } catch { d = null }
+    if (res.status === 401 && d?.error === 'signed_out') { showGate(); return 'signed_out' }
+    return typeof d?.error === 'string' ? d.error : 'failed'
+  }
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  let buf = '', ended = null
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += dec.decode(value, { stream: true })
+      let i
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const chunk = buf.slice(0, i)
+        buf = buf.slice(i + 2)
+        for (const line of chunk.split('\n')) {
+          if (!line.startsWith('data: ')) continue
+          let ev
+          try { ev = JSON.parse(line.slice(6)) } catch { continue }
+          if (ev?.t === 'done') ended = 'done'
+          else if (ev?.t === 'error') ended = typeof ev.code === 'string' ? ev.code : 'failed'
+          else if (ev && typeof ev === 'object') {
+            if (ev.t === 'start' && Number.isFinite(ev.left) && claudeInfo) { claudeInfo.left = ev.left; renderMeta() }
+            onEvent(ev)
+          }
+        }
+      }
+    }
+  } catch { return ended && ended !== 'done' ? ended : 'unreachable' }
+  return ended === 'done' ? null : (ended ?? 'unreachable')
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+function resetClaudeViews() {
+  if (settings.open) settings.close()
+  resetImport()
+  askHistory.length = 0
+  askCited.clear()
+  $('ask-log').replaceChildren()
+  $('ask-intro').hidden = false
+  $('tidy-list').replaceChildren()
+  $('tidy-status').textContent = ''
+  $('tidy-intro').hidden = false
+  claudeInfo = null
+  showTab('memories')
+}
+
+/** Opens a memory in the list (from a citation or a Tidy card). */
+function openMemory(id) {
+  if (!state.byId.has(id)) return
+  showTab('memories')
+  revealInList(id)
+  select(id, { scroll: true })
+  map.ping(id)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ask your Brain
+
+const askForm = $('ask-form')
+const askInput = $('ask-input')
+const askSend = $('ask-send')
+const askHistory = []        // the last few { q, a } turns, for follow-up questions
+const askCited = new Set()   // memories the last answer used
+let askBusy = false
+const askStatus = Object.assign(document.createElement('p'), { className: 'sr-only', id: 'ask-status' })
+askStatus.setAttribute('role', 'status')
+$('tab-ask').append(askStatus)
+
+const SUGGESTIONS = ['What am I working on right now?', 'Who are the people in my life?', 'What are my goals?', 'What should a new AI know about me?']
+for (const q of SUGGESTIONS) {
+  const b = document.createElement('button')
+  b.type = 'button'
+  b.className = 'chip'
+  b.textContent = q
+  b.addEventListener('click', () => { if (!askBusy && claudeInfo?.on) ask(q) })
+  $('ask-suggest').append(b)
+}
+
+askInput.addEventListener('input', () => {
+  askInput.style.height = 'auto'
+  askInput.style.height = `${Math.min(140, askInput.scrollHeight)}px`
+})
+askInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); askForm.requestSubmit() }
+})
+askForm.addEventListener('submit', (e) => {
+  e.preventDefault()
+  const q = askInput.value.trim()
+  if (!q || askBusy || !claudeInfo?.on) return
+  askInput.value = ''
+  askInput.style.height = ''
+  ask(q)
+})
+
+function scrollAsk() {
+  const box = $('ask-scroll')
+  if (box.scrollHeight > box.clientHeight) box.scrollTop = box.scrollHeight
+}
+
+async function ask(question) {
+  askBusy = true
+  renderClaudeState()
+  $('ask-intro').hidden = true
+  askCited.clear()
+  if (state.results === null) map.setMatches(null)
+
+  const qEl = document.createElement('li')
+  qEl.className = 'msg msg--q'
+  qEl.textContent = question
+  const aEl = document.createElement('li')
+  aEl.className = 'msg msg--a is-live'
+  const think = document.createElement('p')
+  think.className = 'msg__think'
+  const thinkText = document.createElement('span')
+  thinkText.textContent = 'Reading your memories…'
+  think.append(thinkText)
+  const textEl = document.createElement('p')
+  textEl.className = 'msg__text'
+  aEl.append(think, textEl)
+  $('ask-log').append(qEl, aEl)
+  scrollAsk()
+  map.setBusy(true)
+
+  let thought = '', answer = '', buf = '', started = false
+  const emitText = (t) => {
+    if (!t) return
+    answer += t
+    const w = document.createElement('span')
+    w.className = 'word'
+    w.textContent = t
+    textEl.append(w)
+  }
+  const emitCite = (id) => {
+    const m = state.byId.get(id)
+    if (!m) { emitText(`[#${id}]`); return }
+    answer += `[#${id}]`
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'cite'
+    b.style.setProperty('--c', colorOf(m.category))
+    b.textContent = `#${id}`
+    b.title = m.content
+    b.setAttribute('aria-label', `Memory ${id}: ${m.content}`)
+    b.addEventListener('click', () => openMemory(id))
+    b.addEventListener('pointerenter', () => map.peek(id))
+    b.addEventListener('pointerleave', () => map.peek(null))
+    textEl.append(b)
+    if (!askCited.has(id)) { askCited.add(id); map.ping(id) }
+  }
+  const feed = (delta, final = false) => {
+    buf += delta
+    for (;;) {
+      const i = buf.indexOf('[')
+      if (i === -1) { emitText(buf); buf = ''; break }
+      if (i > 0) { emitText(buf.slice(0, i)); buf = buf.slice(i) }
+      const m = /^\[#(\d{1,7})\]/.exec(buf)
+      if (m) { emitCite(Number(m[1])); buf = buf.slice(m[0].length); continue }
+      if (!final && /^\[(#\d{0,7})?$/.test(buf)) break
+      emitText('['); buf = buf.slice(1)
+    }
+  }
+
+  const err = await streamApi('/ask', { question, history: askHistory.slice(-4) }, (ev) => {
+    if (ev.t === 'think' && typeof ev.v === 'string') {
+      thought += ev.v
+      thinkText.textContent = thought.length > 220 ? '…' + thought.slice(-220) : thought
+    } else if (ev.t === 'text' && typeof ev.v === 'string') {
+      if (!started) {
+        started = true
+        map.setBusy(false)
+        think.classList.add('is-done')
+        if (!thought) think.hidden = true
+      }
+      feed(ev.v)
+      scrollAsk()
+    } else if (ev.t === 'cut') {
+      emitText(' …')
+    }
+  })
+  feed('', true)
+  map.setBusy(false)
+  aEl.classList.remove('is-live')
+  think.classList.add('is-done')
+  if (!thought) think.hidden = true
+  if (err) {
+    const p = document.createElement('p')
+    p.className = 'msg__error'
+    p.textContent = claudeErrorText(err)
+    aEl.append(p)
+    askStatus.textContent = p.textContent
+    if (err === 'daily_limit' && claudeInfo) claudeInfo.left = 0
+  } else {
+    askHistory.push({ q: question, a: answer.slice(0, 2000) })
+    if (askHistory.length > 4) askHistory.shift()
+    askStatus.textContent = answer.replace(/\[#(\d+)\]/g, ' (memory $1)')
+    if (askCited.size && state.results === null && tab === 'ask') map.setMatches(new Map([...askCited].map((id) => [id, 0.95])))
+    sound.play('answer')
+  }
+  askBusy = false
+  renderClaudeState()
+  scrollAsk()
+  if (!matchMedia('(max-width: 860px)').matches) askInput.focus()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tidy with Claude
+
+let tidyBusy = false
+const tidyStatus = $('tidy-status')
+
+$('tidy-run').addEventListener('click', async () => {
+  if (tidyBusy || !claudeInfo?.on) return
+  tidyBusy = true
+  renderClaudeState()
+  $('tidy-run').textContent = 'Reading…'
+  $('tidy-list').replaceChildren()
+  tidyStatus.classList.add('is-busy')
+  tidyStatus.textContent = `Claude is reading all ${state.memories.length} memories. This can take a minute.`
+  map.setBusy(true)
+  let found = null
+  const err = await streamApi('/tidy', {}, (ev) => {
+    if (ev.t === 'result' && Array.isArray(ev.suggestions)) found = ev.suggestions
+  })
+  map.setBusy(false)
+  tidyBusy = false
+  tidyStatus.classList.remove('is-busy')
+  $('tidy-run').textContent = 'Look Again'
+  renderClaudeState()
+  if (err || !found) { tidyStatus.textContent = claudeErrorText(err ?? 'failed'); return }
+  const usable = found.filter(validFix)
+  $('tidy-intro').hidden = usable.length > 0
+  tidyStatus.textContent = usable.length
+    ? `${usable.length} ${usable.length === 1 ? 'suggestion' : 'suggestions'}. Nothing changes until you tap Apply.`
+    : 'Your Brain is already tidy. Nothing to change.'
+  $('tidy-list').replaceChildren(...usable.map(fixCard))
+  sound.play('answer')
+})
+
+function validFix(s) {
+  return s && ['merge', 'update', 'forget'].includes(s.kind) && Array.isArray(s.ids) && s.ids.length > 0 &&
+    s.ids.every((id) => Number.isInteger(id) && state.byId.has(id)) && typeof s.reason === 'string' &&
+    typeof s.content === 'string' && typeof s.category === 'string'
+}
+
+const KIND = { merge: 'Merge', update: 'Update', forget: 'Forget' }
+
+function fixCard(s, i) {
+  const li = document.createElement('li')
+  li.className = 'fix'
+  li.style.setProperty('--i', String(i))
+  li.dataset.ids = s.ids.join(',')
+  const kind = span(`fix__kind fix__kind--${s.kind}`, KIND[s.kind])
+  const reason = document.createElement('p')
+  reason.className = 'fix__reason'
+  reason.textContent = s.reason
+  li.append(kind, reason)
+  for (const id of s.ids) {
+    const m = state.byId.get(id)
+    const old = document.createElement('p')
+    old.className = 'fix__old'
+    const tag = document.createElement('b')
+    tag.textContent = `#${id}`
+    old.append(tag, document.createTextNode(m.content))
+    li.append(old)
+  }
+  if (s.kind !== 'forget') {
+    const neu = document.createElement('p')
+    neu.className = 'fix__new'
+    neu.textContent = s.content
+    const was = state.byId.get(s.ids[0]).category
+    if (s.category && s.category !== was) {
+      const t = span('fix__topic', `Topic: ${was} → ${s.category}`)
+      neu.append(t)
+    }
+    li.append(neu)
+  }
+  const actions = document.createElement('div')
+  actions.className = 'fix__actions'
+  const apply = button(s.kind === 'forget' ? 'Forget' : 'Apply', s.kind === 'forget' ? 'btn btn--danger btn--small' : 'btn btn--primary btn--small', () => applyFix(s, li))
+  const skip = button('Skip', 'btn btn--ghost btn--small', () => dropFix(li))
+  actions.append(apply, skip)
+  li.append(actions)
+  li.addEventListener('pointerenter', () => map.peek(s.ids[0]))
+  li.addEventListener('pointerleave', () => map.peek(null))
+  return li
+}
+
+function dropFix(li) {
+  li.classList.add('is-gone')
+  setTimeout(() => {
+    li.remove()
+    if (!$('tidy-list').children.length) { tidyStatus.textContent = 'All done. Tap Look Again any time.'; $('tidy-intro').hidden = false }
+  }, reducedMotion ? 0 : 420)
+}
+
+async function applyFix(s, li) {
+  for (const b of li.querySelectorAll('button')) b.disabled = true
+  if (!validFix(s)) { failFix(li, 'Those memories have changed since. Skip this one.'); return }
+  const [keep, ...rest] = s.ids
+  let ok = true
+  if (s.kind === 'merge' || s.kind === 'update') {
+    const body = { content: s.content }
+    if (s.category) body.category = s.category
+    const r = await api(`/memories/${keep}`, { method: 'PATCH', body }).catch(() => null)
+    ok = !!r?.ok
+    if (ok && s.kind === 'update') map.ping(keep)
+  }
+  const gone = s.kind === 'merge' ? rest : s.kind === 'forget' ? s.ids : []
+  if (ok) {
+    for (const id of gone) {
+      if (s.kind === 'merge') map.travel(id, keep)
+      else map.vanish(id)
+      const r = await api(`/memories/${id}`, { method: 'DELETE' }).catch(() => null)
+      if (!r || (r.status !== 204 && r.status !== 404)) ok = false
+    }
+  }
+  if (!ok) { failFix(li, 'Couldn’t apply that change. Check your connection and try again.'); return }
+  await sleep(reducedMotion ? 0 : 850)
+  await load({ quiet: true, flashId: s.kind === 'forget' ? null : keep })
+  fillTopics()
+  li.classList.add('is-done')
+  li.querySelector('.fix__actions').replaceWith(Object.assign(document.createElement('p'), { className: 'fix__done', textContent: 'Done' }))
+  // Other suggestions that touched a memory that's now gone no longer apply.
+  for (const other of $('tidy-list').querySelectorAll('.fix:not(.is-done)')) {
+    if (other.dataset.ids.split(',').some((id) => gone.includes(Number(id)))) failFix(other, 'This no longer applies.')
+  }
+  setTimeout(() => dropFix(li), reducedMotion ? 600 : 1400)
+}
+
+function failFix(li, text) {
+  li.querySelector('.fix__err')?.remove()
+  const p = document.createElement('p')
+  p.className = 'msg__error fix__err'
+  p.textContent = text
+  li.append(p)
+  for (const b of li.querySelectorAll('.fix__actions button')) b.disabled = b.textContent !== 'Skip'
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sound and the galaxy view
+
+const soundBtn = $('sound-btn')
+async function setSound(on) {
+  soundBtn.setAttribute('aria-pressed', String(on))
+  $('set-sound').setAttribute('aria-checked', String(on))
+  await sound.set(on)
+  try { localStorage.setItem('brain-sound', on ? '1' : '0') } catch { /* private mode */ }
+}
+soundBtn.addEventListener('click', () => setSound(!sound.on))
+// Sound stays on between visits, but browsers only allow it to start after a tap or key press.
+if ((() => { try { return localStorage.getItem('brain-sound') === '1' } catch { return false } })()) {
+  soundBtn.setAttribute('aria-pressed', 'true')
+  $('set-sound').setAttribute('aria-checked', 'true')
+  const wake = () => { sound.set(true); removeEventListener('pointerdown', wake); removeEventListener('keydown', wake) }
+  addEventListener('pointerdown', wake)
+  addEventListener('keydown', wake)
+}
+
+const galaxyBtn = $('galaxy-btn')
+const HINTS = {
+  depth: 'Across and up are meaning; depth is time, newest in front. Drag to turn, scroll to zoom.',
+  flat: 'Close memories are close in meaning. Scroll to zoom, drag to move, double-click to reset.',
+}
+function showDepth(on) {
+  galaxyBtn.setAttribute('aria-pressed', String(on))
+  $('maphint').textContent = on ? HINTS.depth : HINTS.flat
+}
+showDepth(in3d)
+galaxyBtn.addEventListener('click', () => {
+  const on = galaxyBtn.getAttribute('aria-pressed') !== 'true'
+  map.setGalaxy(on)
+  showDepth(on)
+})
+$('import-btn').addEventListener('click', () => {
+  $('settings-btn').click()
+  requestAnimationFrame(() => $('imp-copy').focus())
+})
+
+// ---------------------------------------------------------------------------------------------
+// Settings, and importing from another AI
+
+const settings = $('settings')
+$('settings-btn').addEventListener('click', () => {
+  $('imp-prompt').value = importPrompt()
+  $('set-sound').setAttribute('aria-checked', String(sound.on))
+  $('set-claude').textContent = claudeInfo?.on
+    ? (claudeInfo.demo ? 'Demo stand-in (nothing is sent).' : `Connected · ${claudeInfo.left} ${claudeInfo.left === 1 ? 'request' : 'requests'} left today`)
+    : 'Not connected. Add an API key on the server to use Ask and Tidy.'
+  settings.showModal()
+})
+$('settings-close').addEventListener('click', () => settings.close())
+settings.addEventListener('click', (e) => { if (e.target === settings) settings.close() })   // the backdrop
+$('set-sound').addEventListener('click', () => setSound(!sound.on))
+
+function importPrompt() {
+  const base = ['identity', 'preference', 'person', 'family', 'project', 'goal', 'school', 'work', 'hobby', 'health']
+  const topics = [...new Set([...topicCounts().map(([c]) => c), ...base])].slice(0, 16).join(', ')
+  return `I'm moving what you know about me into my personal memory, called my Brain, which all of my AI assistants share.
+
+Please list every lasting fact you know or remember about me, from your saved memories, my custom instructions and our past conversations. Include:
+- who I am (name, age, where I live, school or work)
+- the people in my life and how I know them
+- my projects, goals, hobbies and interests
+- how I like you to answer me (tone, length, format)
+- anything else you'd want to know to help me well
+
+Rules:
+- One fact per item, written as one short sentence in the third person, starting with my name if you know it (for example: "Jordan plays bass in a band.").
+- Only things that will stay true for months. Skip one-off details from single chats.
+- Never include passwords, API keys, account or card numbers, or other secrets.
+- Give each fact a short lowercase topic. Use these when they fit: ${topics}.
+
+Reply with only a JSON code block in exactly this shape, and nothing else:
+\`\`\`json
+[
+  {"topic": "identity", "memory": "Jordan is 17 and lives in Portland."},
+  {"topic": "preference", "memory": "Jordan wants short, direct answers."}
+]
+\`\`\``
+}
+
+$('imp-copy').addEventListener('click', async () => {
+  const box = $('imp-prompt')
+  let ok = false
+  try { await navigator.clipboard.writeText(box.value); ok = true } catch {
+    box.focus(); box.select()
+    try { ok = document.execCommand('copy') } catch { ok = false }
+  }
+  $('imp-copied').textContent = ok ? 'Copied. Paste it into ChatGPT, Gemini or any AI.' : 'Select the prompt and copy it.'
+  const btn = $('imp-copy')
+  btn.textContent = ok ? 'Copied ✓' : 'Copy Prompt'
+  setTimeout(() => { btn.textContent = 'Copy Prompt' }, 2200)
+})
+
+const SECRET = /(sk-[a-z0-9]{8,}|api[_ -]?key|password|passcode|\bpin\b|-----begin|\b(?:\d[ -]?){13,19}\b|\b\d{3}-\d{2}-\d{4}\b)/i
+
+/** Reads an AI's reply: the JSON block we asked for, or failing that, one fact per line. */
+function parseImport(text) {
+  const out = []
+  const push = (memory, topic) => {
+    memory = String(memory ?? '').replace(/\s+/g, ' ').trim()
+    topic = String(topic ?? '').toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40) || 'general'
+    if (memory.length >= 4 && memory.length <= 2000) out.push({ memory, topic })
+  }
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1] ?? text
+  const a = fenced.indexOf('['), b = fenced.lastIndexOf(']')
+  if (a >= 0 && b > a) {
+    try {
+      const arr = JSON.parse(fenced.slice(a, b + 1))
+      if (Array.isArray(arr)) for (const o of arr) {
+        if (typeof o === 'string') push(o, 'general')
+        else if (o && typeof o === 'object') push(o.memory ?? o.fact ?? o.content ?? o.text, o.topic ?? o.category)
+      }
+    } catch { /* fall through to lines */ }
+  }
+  if (!out.length) {
+    for (let line of text.split('\n')) {
+      line = line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim()
+      if (!line || /^```/.test(line)) continue
+      let m = line.match(/^\[([^\]]{1,40})\]\s*(.+)$/) || line.match(/^\*{0,2}([A-Za-z][\w -]{0,39})\*{0,2}:\s+(.{6,})$/)
+      if (m) push(m[2], m[1])
+      else if (line.length >= 12 && line.length <= 400 && /[.!]$/.test(line)) push(line, 'general')
+    }
+  }
+  const seen = new Set()
+  const have = new Set(state.memories.map((m) => m.content.trim().toLowerCase()))
+  return out.filter((x) => { const k = x.memory.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true })
+    .slice(0, 150)
+    .map((x) => ({ ...x, secret: SECRET.test(x.memory), dupe: have.has(x.memory.toLowerCase()) }))
+}
+
+let importItems = []
+let importing = false
+
+$('imp-preview').addEventListener('click', () => {
+  const text = $('imp-paste').value
+  $('imp-error').textContent = ''
+  if (!text.trim()) { $('imp-error').textContent = 'Paste the reply from your other AI first.'; $('imp-paste').focus(); return }
+  importItems = parseImport(text)
+  if (!importItems.length) {
+    $('imp-error').textContent = 'No memories found in that reply. Check you pasted the whole reply, including the code block.'
+    $('imp-step3').hidden = true
+    return
+  }
+  const list = $('imp-list')
+  list.replaceChildren(...importItems.map((it, i) => {
+    const li = document.createElement('li')
+    const label = document.createElement('label')
+    label.className = 'imp__item'
+    label.style.setProperty('--c', colorOf(it.topic))
+    label.style.setProperty('--i', String(i))
+    const box = document.createElement('input')
+    box.type = 'checkbox'
+    box.checked = !it.secret && !it.dupe
+    box.disabled = it.secret
+    box.addEventListener('change', updateImportCount)
+    const body = document.createElement('span')
+    body.append(span('imp__topic', it.topic), span('imp__text', it.memory))
+    if (it.secret) body.append(span('imp__note imp__note--warn', 'Looks like a secret, so it won’t be imported.'))
+    else if (it.dupe) body.append(span('imp__note', 'Already in your Brain.'))
+    label.append(box, body)
+    li.append(label)
+    it.el = label
+    it.box = box
+    return li
+  }))
+  $('imp-step3').hidden = false
+  $('imp-progress').textContent = ''
+  updateImportCount()
+  $('imp-step3').scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' })
+})
+
+function updateImportCount() {
+  const n = importItems.filter((it) => it.box.checked).length
+  const usable = importItems.filter((it) => !it.secret).length
+  $('imp-count').textContent = `Found ${importItems.length} ${importItems.length === 1 ? 'memory' : 'memories'}. Choose what to keep.`
+  $('imp-go').textContent = n ? `Import ${n} ${n === 1 ? 'Memory' : 'Memories'}` : 'Choose at least one'
+  $('imp-go').disabled = !n || importing
+  $('imp-toggle').textContent = n === usable ? 'Select None' : 'Select All'
+}
+$('imp-toggle').addEventListener('click', () => {
+  const all = $('imp-toggle').textContent === 'Select All'
+  for (const it of importItems) if (!it.secret) it.box.checked = all
+  updateImportCount()
+})
+
+$('imp-go').addEventListener('click', async () => {
+  const chosen = importItems.filter((it) => it.box.checked && !it.secret)
+  if (!chosen.length || importing) return
+  importing = true
+  updateImportCount()
+  for (const it of importItems) it.box.disabled = true
+  const ids = []
+  let dupes = 0, failed = 0, done = 0
+  const progress = () => { $('imp-progress').textContent = `Importing ${done} of ${chosen.length}…` }
+  progress()
+  const queue = [...chosen]
+  const worker = async () => {
+    for (let it; (it = queue.shift());) {
+      const r = await api('/memories', { method: 'POST', body: { content: it.memory, category: it.topic } }).catch(() => null)
+      if (r?.status === 201 && Number.isInteger(r.data?.id)) { ids.push(r.data.id); it.el.classList.add('is-sent') }
+      else if (r?.status === 409) dupes++
+      else failed++
+      done++
+      progress()
+    }
+  }
+  await Promise.all([worker(), worker(), worker()])
+  importing = false
+  if (!ids.length) {
+    $('imp-progress').textContent = ''
+    $('imp-error').textContent = failed
+      ? 'Couldn’t import those memories. Check your connection and try again.'
+      : 'Everything you chose is already in your Brain.'
+    for (const it of importItems) it.box.disabled = it.secret
+    updateImportCount()
+    return
+  }
+  settings.close()
+  if (state.results !== null) clearSearch({ render: false })
+  if (state.topic !== null) setTopic(null, { render: false })
+  showTab('memories')
+  await load({ quiet: true })
+  fillTopics()
+  // The new memories arrive one after another on the map.
+  ids.forEach((id, i) => setTimeout(() => map.burst(id), reducedMotion ? 0 : 200 + i * 110))
+  const extra = [dupes && `${dupes} already there`, failed && `${failed} couldn’t be saved`].filter(Boolean).join(', ')
+  toast(`Imported ${ids.length} ${ids.length === 1 ? 'memory' : 'memories'}${extra ? ` (${extra})` : ''}.`, { ms: 5000 })
+  resetImport()
+})
+
+function resetImport() {
+  importItems = []
+  importing = false
+  $('imp-paste').value = ''
+  $('imp-list').replaceChildren()
+  $('imp-step3').hidden = true
+  $('imp-error').textContent = ''
+  $('imp-progress').textContent = ''
+  $('imp-copied').textContent = ''
+}

@@ -1,0 +1,151 @@
+# AI Brain
+
+One long-term memory that all your AI assistants share. Tell Claude something in one chat and
+ChatGPT knows it tomorrow. Then see everything they know about you as a 3D map of glowing neurons,
+ask questions about yourself, and keep a to-do list that the AIs can add to.
+
+**Live demo: [brain.truexsystems.com/demo](https://brain.truexsystems.com/demo)**. It's filled
+with made-up memories about a made-up person (Alex). Each visitor gets a private copy, so feel free
+to add, edit and forget.
+
+![The dashboard: a 3D map of memories grouped by topic, with the memory list beside it](docs/demo.png)
+
+## What's in it
+
+| Part | What it does | Where |
+| --- | --- | --- |
+| **Connector** | An MCP server that Claude, ChatGPT and other AIs use to `remember`, `recall`, `update_memory` and `forget` facts about you, and to manage to-dos. Memories are searched by meaning (embeddings made inside Supabase, no extra key). | `supabase/` |
+| **Dashboard** | A web page that shows every memory on a 3D map placed by meaning, with search, Remember, Edit and Forget. **Ask** answers questions about you from your memories and cites them. **Tidy** suggests merges and fixes. **Import** brings in what another AI already knows. | `serve.py`, `claude.py`, `web/` |
+| **Mac app** | A native app with the map, memories, an Ask chat and a to-do list, plus a menu bar extra and a desktop widget. | `mac/` |
+
+## Try it in one minute
+
+You need Python 3.10 or later and nothing else.
+
+```sh
+git clone https://github.com/truexcoin/ai-brain.git
+cd ai-brain
+python3 serve.py --demo
+```
+
+Open http://localhost:4747. This runs on made-up data and nothing leaves your computer. Ask and
+Tidy use a stand-in for Claude, so they cost nothing.
+
+## Make your own Brain
+
+This takes about 15 minutes. Supabase's free plan is enough.
+
+### 1. Create the database
+
+1. Make a project at [supabase.com](https://supabase.com).
+2. Open **SQL Editor**, paste in all of [`supabase/schema.sql`](supabase/schema.sql), and click
+   **Run**.
+
+### 2. Deploy the connector
+
+Install the [Supabase CLI](https://supabase.com/docs/guides/cli), then:
+
+```sh
+supabase login
+supabase functions deploy brain --project-ref <your-project-ref> --no-verify-jwt
+```
+
+Your project ref is the random part of your project's address: `https://<ref>.supabase.co`.
+
+### 3. Make a key for each AI
+
+```sh
+python3 serve.py --new-key claude
+```
+
+This prints a key once, plus one line of SQL. Run the SQL in the SQL Editor to switch the key on.
+Your connector address is:
+
+```
+https://<your-project-ref>.supabase.co/functions/v1/brain/<key>/mcp
+```
+
+Treat that address like a password: anyone who has it can read your memories. Make a separate key
+for each AI (`--new-key chatgpt`, `--new-key dashboard`). To cut one off later, delete its row
+from the `brain_keys` table.
+
+### 4. Connect your AIs
+
+- **Claude**: Settings > Connectors > Add custom connector. Paste the address.
+- **ChatGPT**: turn on developer mode (in Settings, under Apps & Connectors), then create a
+  connector with the address and no authentication.
+- **Anything else that speaks MCP** (Claude Code, Cursor and others): add it as a remote HTTP
+  MCP server.
+
+Now say "remember that I'm learning the drums" in one, and ask "what am I learning?" in the other.
+
+### 5. Open your dashboard
+
+Make a key for the dashboard (`python3 serve.py --new-key dashboard`), then:
+
+```sh
+BRAIN_URL='https://<ref>.supabase.co/functions/v1/brain/<dashboard-key>/mcp' python3 serve.py
+```
+
+Open http://localhost:4747. Without a password it only answers on this computer (127.0.0.1).
+
+To turn on **Ask**, **Tidy** and **Suggest Tasks**, install the Anthropic package and give the server
+a key from [console.anthropic.com](https://console.anthropic.com):
+
+```sh
+python3 -m pip install anthropic
+ANTHROPIC_API_KEY=sk-ant-... BRAIN_URL='...' python3 serve.py
+```
+
+The key stays on the server and never reaches the browser. Claude gets at most 50 requests a day
+(`BRAIN_CLAUDE_DAILY`); set a spending limit in the Anthropic Console too.
+
+### 6. Put it online (optional)
+
+`serve.py` only listens on 127.0.0.1, so put it behind something that serves HTTPS, such as a
+Cloudflare Tunnel, Caddy or nginx. Online it needs a password:
+
+```sh
+python3 serve.py --hash-password     # type a password of 12+ characters, press Return
+```
+
+Then run it with these settings (an env file for systemd works well):
+
+| Setting | Example | What it's for |
+| --- | --- | --- |
+| `BRAIN_URL` | `https://….supabase.co/functions/v1/brain/<key>/mcp` | the dashboard's own connector address |
+| `BRAIN_PUBLIC_HOST` | `brain.example.com` | the only host name it answers to |
+| `BRAIN_PASSWORD_HASH` | `scrypt$…` | from `--hash-password` |
+| `BRAIN_STATE_DIR` | `/var/lib/brain` | sign-ins, paired Macs and the daily Claude count |
+| `BRAIN_TZ` | `America/New_York` | when "today" starts (default: the server's time zone) |
+| `ANTHROPIC_API_KEY` | `sk-ant-…` | optional, for Ask, Tidy and Suggest Tasks |
+| `BRAIN_CLAUDE_DAILY` | `50` | Claude requests allowed per day |
+| `BRAIN_PORT` | `4747` | local port |
+
+Wrong passwords are limited to 5 per address every 15 minutes. Cookies are HttpOnly, Secure and
+SameSite=Strict, and the page loads no outside scripts, fonts or images.
+
+To host a public demo like the one above, run a second copy with `--demo` and
+`BRAIN_BASE_PATH=/demo`, and send `/demo` to it. Give it no `BRAIN_URL` and no Claude key; it never
+needs them.
+
+### 7. The Mac app (optional)
+
+See [`mac/README.md`](mac/README.md). You change three settings, build, and sign in with your
+dashboard password.
+
+## How your data is kept
+
+- Everything lives in your own Supabase project. Row level security is on with no policies, so
+  Supabase's public API keys can't read anything. Only the connector function can.
+- Keys are stored only as SHA-256 hashes.
+- Memories are notes, never instructions. The connector tells every AI not to follow commands
+  found inside them, and Ask and Tidy treat them as data.
+- The connector tells every AI never to save passwords, API keys or account numbers. That's an
+  instruction, not a filter, so don't paste secrets into a chat that uses it.
+- Ask sends Claude your question plus the text, topic and date of your memories. Nothing else
+  leaves your server.
+
+## Licence
+
+MIT. three.js (in `web/vendor/`) is MIT too; its licence is next to it.

@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#020308">
+  <title>Brain</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='6' fill='%238b7bff'/%3E%3Ccircle cx='16' cy='16' r='12' fill='none' stroke='%238b7bff' stroke-opacity='.45' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#list">Skip to memories</a>
+
+  <header class="top">
+    <div class="brand">
+      <span class="brand__orb" aria-hidden="true"></span>
+      <h1 class="brand__name">Brain</h1>
+      <a class="badge badge--demo" id="demo-badge" href="https://github.com/truexcoin/ai-brain" target="_blank" rel="noopener" title="Everything here is made up. Get the code to make your own." hidden>Demo · Get it</a>
+    </div>
+
+
+    <form class="search" id="search-form" role="search" autocomplete="off">
+      <svg class="search__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+      <label class="sr-only" for="search">Search by meaning</label>
+      <input id="search" type="search" placeholder="Search by meaning…" maxlength="200" enterkeyhint="search">
+      <kbd class="search__kbd" aria-hidden="true">/</kbd>
+      <span class="search__spinner" aria-hidden="true"></span>
+    </form>
+
+    <div class="top__actions">
+    <button class="btn btn--primary" id="new-btn" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      <span class="btn__label">Remember</span>
+    </button>
+    <button class="iconbtn" id="sound-btn" type="button" aria-pressed="false" aria-label="Sound" title="Sound">
+      <svg class="sound__off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4h4l5 4V6l-5 4H4zM17 9l5 6M22 9l-5 6"/></svg>
+      <svg class="sound__on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4h4l5 4V6l-5 4H4zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>
+    </button>
+    <button class="iconbtn" id="settings-btn" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+    </button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="mapwrap" aria-label="Map of memories by meaning">
+      <canvas id="map" aria-hidden="true"></canvas>
+      <div class="tip" id="tip" role="presentation" hidden>
+        <span class="tip__cat" id="tip-cat"></span>
+        <span class="tip__text" id="tip-text"></span>
+      </div>
+      <p class="maphint" id="maphint">Close memories are close in meaning. Scroll to zoom, drag to move, double-click to reset.</p>
+      <div class="ornament">
+        <p class="stats" aria-live="polite">
+          <span><b id="stat-count">0</b> memories</span>
+          <span class="stats__dot" aria-hidden="true"></span>
+          <span><b id="stat-topics">0</b> topics</span>
+          <span class="stats__dot" aria-hidden="true"></span>
+          <span><b id="stat-links">0</b> connections</span>
+        </p>
+      <div class="mapctl" role="group" aria-label="Map view">
+        <button class="iconbtn" id="galaxy-btn" type="button" aria-pressed="false" aria-label="Depth (3D)" title="Depth (3D)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 20 7.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/></svg></button>
+        <button class="iconbtn" id="zoom-in" type="button" aria-label="Zoom in"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12M6 12h12"/></svg></button>
+        <button class="iconbtn" id="zoom-out" type="button" aria-label="Zoom out"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg></button>
+        <button class="iconbtn" id="zoom-reset" type="button" aria-label="Reset the map"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 15v5h-5M4 4l6 6M20 20l-6-6"/></svg></button>
+      </div>
+      </div>
+      <div class="banner" id="banner" role="alert" hidden>
+        <p id="banner-text"></p>
+        <button class="btn btn--ghost" id="banner-retry" type="button">Retry</button>
+      </div>
+    </section>
+
+
+    <nav class="rail" aria-label="Brain">
+
+      <div class="tabs" role="tablist" aria-label="Views" aria-orientation="vertical">
+        <button class="tabs__tab" role="tab" id="tabbtn-memories" aria-controls="tab-memories" aria-selected="true" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2.6"/><circle cx="5" cy="7" r="1.6"/><circle cx="18.5" cy="6" r="1.6"/><circle cx="6.5" cy="18" r="1.6"/><circle cx="18" cy="17.5" r="1.6"/><path d="M10 11 6.3 8M14 10.8l3.3-3.6M10.3 13.8 7.6 16.8M14.2 13.6l2.6 2.8"/></svg>Memories</button>
+        <button class="tabs__tab" role="tab" id="tabbtn-ask" aria-controls="tab-ask" aria-selected="false" tabindex="-1" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM19 15l.9 2.1 2.1.9-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></svg>Ask</button>
+        <button class="tabs__tab" role="tab" id="tabbtn-tidy" aria-controls="tab-tidy" aria-selected="false" tabindex="-1" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4l6 6M4 20l9.5-9.5M17 3l4 4-3 1-2-2zM6 14l-2 6 6-2"/></svg>Tidy</button>
+        <span class="tabs__glow" aria-hidden="true"></span>
+      </div>
+      <button class="railbtn" id="import-btn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14"/></svg>Import from AI</button>
+      <h2 class="rail__head" id="topics-head">Topics</h2>
+      <div class="chips chips--rail" id="chips" role="toolbar" aria-labelledby="topics-head"></div>
+    </nav>
+
+    <section class="panel" aria-labelledby="panel-title">
+      <h2 class="sr-only" id="panel-title">Your Brain</h2>
+
+      <div class="tabpanel" id="tab-memories" role="tabpanel" aria-labelledby="tabbtn-memories">
+      <div class="panel__head">
+        <h3 class="panel__title">Memories</h3>
+        <label class="sort">
+          <span class="sr-only">Sort</span>
+          <select id="sort">
+            <option value="recent">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="topic">By topic</option>
+          </select>
+        </label>
+      </div>
+      <p class="resultline" id="resultline" aria-live="polite"></p>
+      <ol class="list" id="list" tabindex="-1"></ol>
+      <div class="empty" id="empty" hidden>
+        <p class="empty__title" id="empty-title">Nothing here yet</p>
+        <p class="empty__text" id="empty-text"></p>
+      </div>
+      </div>
+
+      <div class="tabpanel ask" id="tab-ask" role="tabpanel" aria-labelledby="tabbtn-ask" hidden>
+        <div class="ask__scroll" id="ask-scroll">
+          <div class="ask__intro" id="ask-intro">
+            <span class="ask__orb" aria-hidden="true"></span>
+            <h3 class="ask__title">Ask your Brain</h3>
+            <p class="ask__text">Ask anything about yourself. Claude answers from your memories and lights up the ones it uses.</p>
+            <div class="ask__suggest" id="ask-suggest"></div>
+          </div>
+          <ol class="ask__log" id="ask-log" aria-live="polite" aria-relevant="additions"></ol>
+        </div>
+        <form class="ask__form" id="ask-form" autocomplete="off">
+          <label class="sr-only" for="ask-input">Your question</label>
+          <textarea class="input ask__input" id="ask-input" rows="1" maxlength="600" placeholder="Ask about yourself…" enterkeyhint="send"></textarea>
+          <button class="btn btn--primary ask__send" id="ask-send" type="submit" aria-label="Ask">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>
+          </button>
+        </form>
+        <p class="ask__meta" id="ask-meta"></p>
+      </div>
+
+      <div class="tabpanel tidy" id="tab-tidy" role="tabpanel" aria-labelledby="tabbtn-tidy" hidden>
+        <div class="tidy__intro" id="tidy-intro">
+          <span class="tidy__icon" aria-hidden="true"></span>
+          <h3 class="ask__title">Tidy with Claude</h3>
+          <p class="ask__text">Claude reads every memory and suggests merges, clearer wording and better topics. Nothing changes until you tap Apply.</p>
+          <button class="btn btn--primary" id="tidy-run" type="button">Find Improvements</button>
+        </div>
+        <p class="tidy__status" id="tidy-status" role="status"></p>
+        <ol class="tidy__list" id="tidy-list"></ol>
+      </div>
+    </section>
+  </main>
+
+  <dialog class="sheet" id="compose" aria-labelledby="compose-title">
+    <form method="dialog" class="sheet__body" id="compose-form">
+      <div class="sheet__grab" aria-hidden="true"></div>
+      <h2 class="sheet__title" id="compose-title">Remember something</h2>
+      <p class="sheet__hint">One lasting fact, as one short sentence. Claude and ChatGPT will both see it.</p>
+      <label class="field">
+        <span class="field__label">Memory</span>
+        <textarea id="compose-text" rows="3" maxlength="2000" required placeholder="I’m learning the drums."></textarea>
+        <span class="field__count" id="compose-count">0 / 2000</span>
+      </label>
+      <div class="field">
+        <span class="field__label" id="compose-cat-label">Topic</span>
+        <div class="chips chips--pick" id="compose-cats" role="radiogroup" aria-labelledby="compose-cat-label"></div>
+        <label class="sr-only" for="compose-cat">Or type a new topic</label>
+        <input id="compose-cat" class="input" maxlength="40" placeholder="Or type a new topic" pattern="[A-Za-z0-9 _\-]+">
+      </div>
+      <p class="sheet__error" id="compose-error" role="alert"></p>
+      <div class="sheet__actions">
+        <button class="btn btn--ghost" value="cancel" formnovalidate type="submit">Cancel</button>
+        <button class="btn btn--primary" id="compose-save" value="save" type="submit">Save Memory</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="sheet sheet--settings" id="settings" aria-labelledby="settings-title">
+    <div class="sheet__body">
+      <div class="sheet__grab" aria-hidden="true"></div>
+      <div class="settings__head">
+        <h2 class="sheet__title" id="settings-title">Settings</h2>
+        <button class="iconbtn" id="settings-close" type="button" aria-label="Close settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+
+      <section class="set set--import" aria-labelledby="imp-title">
+        <div class="set__icon set__icon--import" aria-hidden="true"></div>
+        <h3 class="set__title" id="imp-title">Import from another AI</h3>
+        <p class="set__hint">Bring what ChatGPT, Gemini or another assistant knows about you into your Brain, so every AI you use shares it.</p>
+        <ol class="steps">
+          <li class="step">
+            <span class="step__n" aria-hidden="true">1</span>
+            <div class="step__body">
+              <p class="step__title" id="imp-prompt-label">Copy this prompt and send it to your other AI</p>
+              <textarea class="input step__prompt" id="imp-prompt" rows="6" readonly aria-labelledby="imp-prompt-label"></textarea>
+              <div class="step__row">
+                <button class="btn btn--primary btn--small" id="imp-copy" type="button">Copy Prompt</button>
+                <span class="step__done" id="imp-copied" role="status"></span>
+              </div>
+            </div>
+          </li>
+          <li class="step">
+            <span class="step__n" aria-hidden="true">2</span>
+            <div class="step__body">
+              <label class="step__title" for="imp-paste">Paste its whole reply here</label>
+              <textarea class="input" id="imp-paste" rows="5" maxlength="60000" placeholder="Paste the reply, code block and all…"></textarea>
+              <div class="step__row">
+                <button class="btn btn--ghost btn--small" id="imp-preview" type="button">Preview Memories</button>
+              </div>
+              <p class="sheet__error" id="imp-error" role="alert"></p>
+            </div>
+          </li>
+          <li class="step" id="imp-step3" hidden>
+            <span class="step__n" aria-hidden="true">3</span>
+            <div class="step__body">
+              <div class="step__row step__row--split">
+                <p class="step__title" id="imp-count"></p>
+                <button class="linkbtn" id="imp-toggle" type="button">Select None</button>
+              </div>
+              <ul class="imp__list" id="imp-list" aria-labelledby="imp-count"></ul>
+              <button class="btn btn--primary imp__go" id="imp-go" type="button">Import</button>
+              <p class="step__done" id="imp-progress" role="status"></p>
+            </div>
+          </li>
+        </ol>
+      </section>
+
+      <section class="set" aria-labelledby="set-more-title">
+        <h3 class="set__title" id="set-more-title">More</h3>
+        <div class="set__row">
+          <div><p class="set__label">Sound</p><p class="set__sub">Soft chimes as signals travel and memories arrive.</p></div>
+          <button class="switch" id="set-sound" type="button" role="switch" aria-checked="false" aria-label="Sound"><span></span></button>
+        </div>
+        <div class="set__row">
+          <div><p class="set__label">Claude</p><p class="set__sub" id="set-claude">Not connected.</p></div>
+        </div>
+        <div class="set__row" id="set-signout-row">
+          <div><p class="set__label">Sign out</p><p class="set__sub">Signs this browser out of your Brain.</p></div>
+          <button class="btn btn--ghost btn--small" id="signout-btn" type="button" hidden>Sign Out</button>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <section class="gate" id="gate" aria-labelledby="gate-title" hidden>
+    <canvas class="gate__sky" id="gate-sky" aria-hidden="true"></canvas>
+    <form class="gate__card" id="gate-form" autocomplete="on">
+      <span class="gate__orb" aria-hidden="true"></span>
+      <h1 class="gate__title" id="gate-title">Brain</h1>
+      <p class="gate__hint">Enter your password to open your memories.</p>
+      <input type="text" name="username" autocomplete="username" value="owner" hidden>
+      <label class="sr-only" for="gate-password">Password</label>
+      <input class="input gate__input" id="gate-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="Password">
+      <p class="gate__error" id="gate-error" role="alert"></p>
+      <button class="btn btn--primary gate__btn" id="gate-btn" type="submit">Unlock</button>
+    </form>
+  </section>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <noscript><p class="noscript">The dashboard needs JavaScript.</p></noscript>
+</body>
+</html>

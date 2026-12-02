@@ -1,0 +1,21 @@
+# Allowlist. Everything is ignored unless named below, so keys, notes, backups and memory
+# files can never be committed by accident.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/docs/
+!/serve.py
+!/claude.py
+!/dashboard.sh
+!/web/
+!/supabase/
+/supabase/*
+!/supabase/schema.sql
+!/supabase/functions/
+!/mac/
+/mac/build/
+/mac/Brain.xcodeproj/
+/mac/**/xcuserdata/
+.DS_Store
+__pycache__/
