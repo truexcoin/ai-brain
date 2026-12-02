@@ -26,6 +26,10 @@ struct BrainApp: App {
         .windowToolbarStyle(.unified)
         .handlesExternalEvents(matching: ["*"])
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { Task { await Updater.shared.check() } }
+                    .disabled(Updater.repo == nil)
+            }
             CommandGroup(after: .newItem) {
                 Button("New Task") { model.pane = .todo; model.focusAdd += 1 }
                     .keyboardShortcut("t")
@@ -70,6 +74,20 @@ struct RootView: View {
             if model.connected { MainView() } else { WelcomeView() }
         }
         .tint(Color(hex: "#a597ff"))
+        .sheet(isPresented: Binding(get: { Updater.shared.shouldOffer || Updater.shared.installing },
+                                    set: { if !$0 && !Updater.shared.installing { Updater.shared.later() } })) {
+            UpdateSheet(updater: Updater.shared).preferredColorScheme(.dark)
+        }
+        .alert(Updater.shared.notice ?? "", isPresented: Binding(get: { Updater.shared.notice != nil },
+                                                                set: { if !$0 { Updater.shared.notice = nil } })) {
+            Button("OK") { Updater.shared.notice = nil }
+        }
+        .task {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["BRAIN_SNAPSHOT"] != nil { return }
+            #endif
+            Updater.shared.checkIfDue()
+        }
         .onChange(of: model.connected, initial: true) { _, on in
             if on { brain.start(session: { await model.webSession() }) } else { brain.stop() }
         }
@@ -254,6 +272,7 @@ struct SettingsView: View {
                 }
                 SwiftUI.Section("Claude for importing chat exports") { ClaudeChoice() }
             }
+            SwiftUI.Section("Updates") { UpdateSettings() }
             Text("Add the widget: right-click the desktop, choose Edit Widgets, and search for Brain.")
                 .font(.callout).foregroundStyle(.secondary)
         }

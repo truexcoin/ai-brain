@@ -32,6 +32,9 @@ It works two ways, chosen on the first screen:
   `delete_task`), and the app picks them up within 30 seconds. Type dates into a task
   ("Call Sam on Friday"). Suggest Tasks asks Claude for next steps from your goals; nothing is added
   until you click Add.
+- **Updates**: once a day the app checks this repo's newest GitHub release. Click Install and Restart
+  and it downloads the new version, checks it's signed by the same developer and is the same app,
+  then replaces itself. Turn it off in Settings > Updates, or use Brain > Check for Updates….
 - **Menu bar**: next tasks and quick add.
 - **Widget** (small, medium, large): the map, the memory count and the next to-dos, with circles you
   can click to finish a task. It never shows memory text.
@@ -39,10 +42,12 @@ It works two ways, chosen on the first screen:
 ## Build your own
 
 1. Install [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
-2. In `project.yml`, change the three settings at the top:
+2. In `project.yml`, change the settings at the top:
    - `DEVELOPMENT_TEAM`: your Apple team ID (Xcode > Settings > Accounts; a free account works for
      running on your own Mac).
    - `BRAIN_BUNDLE_ID`: any reverse-domain name, such as `com.yourname.brain`.
+   - `BRAIN_UPDATES`: the GitHub repo whose releases your copy updates from. Set it to your fork,
+     or leave it empty to turn updates off (updates must be signed by your own team to install).
    - `BRAIN_SERVER`: your dashboard's https address, if you have one. It only fills in the address
      on the "Connect to My Brain Website" screen; you can type any address there.
 3. Build and install:

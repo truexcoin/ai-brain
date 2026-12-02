@@ -10,10 +10,11 @@ settings:
     DEVELOPMENT_TEAM: 4B9RWY25Z9              # your Apple team ID
     BRAIN_BUNDLE_ID: com.truexsystems.brain   # any reverse-domain name you own
     BRAIN_SERVER: https://brain.truexsystems.com   # your dashboard's address (https only)
+    BRAIN_UPDATES: truexcoin/ai-brain         # GitHub repo whose releases the app updates from; empty = off
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.1"
+    CURRENT_PROJECT_VERSION: "2"
     ENABLE_HARDENED_RUNTIME: YES
 targets:
   Brain:
@@ -35,6 +36,9 @@ targets:
         NSHumanReadableCopyright: ""
         BrainServer: $(BRAIN_SERVER)
         BrainGroup: $(DEVELOPMENT_TEAM).$(BRAIN_BUNDLE_ID)
+        BrainUpdates: $(BRAIN_UPDATES)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleURLTypes:
           - CFBundleURLName: $(BRAIN_BUNDLE_ID)
             CFBundleURLSchemes: [brain]
@@ -77,6 +81,8 @@ targets:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
         BrainServer: $(BRAIN_SERVER)
         BrainGroup: $(DEVELOPMENT_TEAM).$(BRAIN_BUNDLE_ID)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:

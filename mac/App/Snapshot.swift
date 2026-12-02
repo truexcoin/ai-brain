@@ -97,8 +97,35 @@ enum Snapshot {
         NSApp.terminate(nil)
     }
 
+    /// BRAIN_TEST_UPDATE=1 BRAIN_TEST_VERSION=0.9 BRAIN_TEST_UPDATE_TARGET=<a copy of Brain.app>:
+    /// checks GitHub, installs the release over the copy, and checks a tampered copy is refused.
+    static func runUpdate() async {
+        func say(_ s: String) { print("UPDATE \(s)"); fflush(stdout) }
+        let u = Updater.shared
+        say("repo \(Updater.repo ?? "none") current \(Updater.current)")
+        await u.check()
+        say("available \(u.available?.version ?? "none") url host \(u.available?.download.host() ?? "-") notice \(u.notice ?? "-")")
+        if u.available != nil {
+            await u.install()
+            let target = ProcessInfo.processInfo.environment["BRAIN_TEST_UPDATE_TARGET"] ?? ""
+            let v = Bundle(url: URL(filePath: target)).flatMap { NSDictionary(contentsOf: $0.bundleURL.appending(path: "Contents/Info.plist")) }?["CFBundleShortVersionString"]
+            say("installed: target version now \(v ?? "?") status \(u.status ?? "-") error \(u.error ?? "none")")
+            // A tampered copy must be refused.
+            let bad = FileManager.default.temporaryDirectory.appending(path: "tampered-\(UUID().uuidString)/Brain.app")
+            try? FileManager.default.createDirectory(at: bad.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? FileManager.default.copyItem(at: URL(filePath: target), to: bad)
+            try? Data("alert('x')".utf8).write(to: bad.appending(path: "Contents/Resources/web/app.js"))
+            do { try Updater.verify(bad, version: (v as? String) ?? "") ; say("tampered: ACCEPTED (bad)") }
+            catch let e as UpdateError { say("tampered: refused (\(e.message))") } catch { say("tampered: refused") }
+            do { try Updater.verify(URL(filePath: target), version: "9.9"); say("wrong version: ACCEPTED (bad)") }
+            catch let e as UpdateError { say("wrong version: refused (\(e.message))") } catch {}
+        }
+        NSApp.terminate(nil)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
         if localTest { return await runLocal(model, brain) }
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_UPDATE"] != nil { return await runUpdate() }
         if let f = ProcessInfo.processInfo.environment["BRAIN_TEST_IMPORT"], ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
             return await runImport(brain, files: f.split(separator: ":").map(String.init))
         }
