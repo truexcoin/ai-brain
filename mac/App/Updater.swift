@@ -16,6 +16,7 @@ final class Updater {
     var available: Release?
     var checking = false
     var installing = false
+    var restarting = false       // installed; the prompt closes so the app is allowed to quit
     var status: String?
     var error: String?
     var notice: String?          // the answer to Check for Updates… when there's nothing new
@@ -97,7 +98,7 @@ final class Updater {
         UserDefaults.standard.set(dismissed, forKey: "updateDismissed")
     }
 
-    var shouldOffer: Bool { available != nil && available?.version != dismissed && !installing }
+    var shouldOffer: Bool { available != nil && available?.version != dismissed && !installing && !restarting }
 
     // MARK: Installing
 
@@ -125,6 +126,10 @@ final class Updater {
             let target = Self.installTarget
             _ = try FileManager.default.replaceItemAt(target, withItemAt: newApp, backupItemName: nil, options: [])
             status = "Restarting…"
+            // macOS won't let an app quit while a sheet is open, so close the prompt first.
+            restarting = true
+            installing = false
+            try? await Task.sleep(for: .milliseconds(700))
             Self.relaunch(target)
         } catch let e as UpdateError {
             error = e.message; status = nil
@@ -195,7 +200,10 @@ final class Updater {
         p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$2\"", "sh",
                        String(ProcessInfo.processInfo.processIdentifier), app.path]
         try? p.run()
+        UserDefaults.standard.synchronize()
         NSApp.terminate(nil)
+        // If anything still blocks quitting, quit anyway: the new copy is already in place.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(0) }
     }
 }
 

@@ -75,7 +75,7 @@ struct RootView: View {
         }
         .tint(Color(hex: "#a597ff"))
         .sheet(isPresented: Binding(get: { Updater.shared.shouldOffer || Updater.shared.installing },
-                                    set: { if !$0 && !Updater.shared.installing { Updater.shared.later() } })) {
+                                    set: { if !$0 && !Updater.shared.installing && !Updater.shared.restarting { Updater.shared.later() } })) {
             UpdateSheet(updater: Updater.shared).preferredColorScheme(.dark)
         }
         .alert(Updater.shared.notice ?? "", isPresented: Binding(get: { Updater.shared.notice != nil },
@@ -85,6 +85,16 @@ struct RootView: View {
         .task {
             #if DEBUG
             if ProcessInfo.processInfo.environment["BRAIN_SNAPSHOT"] != nil { return }
+            #endif
+            #if DEBUG
+            // Test: BRAIN_TEST_AUTOINSTALL=1 BRAIN_TEST_VERSION=1.0 checks, shows the prompt, then installs
+            // over this copy and restarts, the same way a click on Install and Restart does.
+            if ProcessInfo.processInfo.environment["BRAIN_TEST_AUTOINSTALL"] != nil {
+                await Updater.shared.check()
+                try? await Task.sleep(for: .seconds(2))
+                await Updater.shared.install()
+                return
+            }
             #endif
             Updater.shared.checkIfDue()
         }
