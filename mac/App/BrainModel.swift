@@ -95,11 +95,15 @@ final class BrainModel {
 
     var chat: [ChatTurn] = []
     var asking = false
+    var chats: [SavedChat] = ChatHistory.load()     // past Ask chats on this Mac, newest first
+    private(set) var chatID: UUID?                  // the saved chat `chat` belongs to
     // Tidy
     var tidyItems: [TidySuggestion] = []
     var tidying = false
     var tidyRan = false
     var tidyError: String?
+    var tidyNote: String?           // what Apply All did
+    var applyingAll = false
     var claudeLeft: Int?
 
     let bridge = MapBridge()
@@ -133,7 +137,8 @@ final class BrainModel {
         poll?.cancel()
         askTask?.cancel()
         searchTask?.cancel()
-        memories = []; links = []; chat = []; selected = nil; loaded = false
+        memories = []; links = []; chat = []; chatID = nil; selected = nil; loaded = false
+        chats = ChatHistory.load()      // empty after Disconnect This Mac
         query = ""; results = nil; topic = nil; claudeLeft = nil; asking = false; searching = false
         bridge.stop()
     }
@@ -218,7 +223,7 @@ final class BrainModel {
 
     func tidy() async {
         guard !tidying else { return }
-        tidying = true; tidyError = nil; tidyItems = []
+        tidying = true; tidyError = nil; tidyNote = nil; tidyItems = []
         do {
             try await api.stream("api/tidy", body: [:]) { ev in
                 switch ev["t"] as? String {
@@ -236,9 +241,17 @@ final class BrainModel {
         }
         tidyRan = true
         tidying = false
+        if UserDefaults.standard.bool(forKey: "tidyAutoApply"), !tidyItems.isEmpty { await applyAll() }
     }
 
     func apply(_ s: TidySuggestion) async throws {
+        try await send(s)
+        tidyItems.removeAll { $0.id == s.id }
+        await load()
+        bridge.reload()
+    }
+
+    private func send(_ s: TidySuggestion) async throws {
         switch s.kind {
         case "merge", "update":
             _ = try await api.request("PATCH", "api/memories/\(s.ids[0])", body: ["content": s.content, "category": s.category])
@@ -246,8 +259,36 @@ final class BrainModel {
         default:
             for id in s.ids { _ = try await api.request("DELETE", "api/memories/\(id)") }
         }
-        tidyItems.removeAll { $0.id == s.id }
+    }
+
+    /// Memories that applying these suggestions removes (merged away or forgotten).
+    static func removes(_ list: [TidySuggestion]) -> Int {
+        list.reduce(0) { $0 + ($1.kind == "merge" ? $1.ids.count - 1 : $1.kind == "forget" ? $1.ids.count : 0) }
+    }
+
+    /// Applies every suggestion in order. One that touches a memory an earlier one already changed, or
+    /// one that's gone, is skipped and stays in the list, since Claude wrote it before that change.
+    func applyAll() async {
+        guard !applyingAll, !tidyItems.isEmpty else { return }
+        applyingAll = true; tidyError = nil; tidyNote = nil
+        defer { applyingAll = false }
+        var touched = Set<Int>(), done: [TidySuggestion] = [], skipped = 0, failed = 0
+        for s in tidyItems {
+            let usable = (s.kind == "forget" || !s.content.isEmpty) && s.ids.allSatisfy { memory($0) != nil }
+            guard usable, touched.isDisjoint(with: s.ids) else { skipped += 1; continue }
+            touched.formUnion(s.ids)
+            do { try await send(s); done.append(s) } catch { failed += 1 }
+        }
+        let ids = Set(done.map(\.id))
+        tidyItems.removeAll { ids.contains($0.id) }
         await load()
+        bridge.reload()
+        var parts = ["Applied \(done.count) of \(done.count + skipped + failed)"]
+        let removed = Self.removes(done)
+        if removed > 0 { parts.append("removed \(removed) \(removed == 1 ? "memory" : "memories")") }
+        if skipped > 0 { parts.append("\(skipped) left because an earlier change touched the same memories") }
+        if failed > 0 { parts.append("\(failed) didn't go through") }
+        tidyNote = parts.joined(separator: ", ") + "."
     }
 
     enum Saved { case saved(Int), dupe, failed }
@@ -352,12 +393,55 @@ final class BrainModel {
         askTask = task
         await task.value
         asking = false
+        saveChat()
     }
 
     func newChat() {
         askTask?.cancel()
+        saveChat()
         chat = []
+        chatID = nil
         asking = false
+    }
+
+    // MARK: Chat history
+
+    /// Keeps the open chat's finished turns in the history.
+    private func saveChat() {
+        let turns = chat.filter { $0.state == .done && !$0.answer.isEmpty }
+            .map { SavedChat.Turn(question: $0.question, answer: $0.answer, thinking: $0.thinking, cut: $0.cut) }
+        guard !turns.isEmpty else { return }
+        let id = chatID ?? UUID()
+        chatID = id
+        let saved = SavedChat(id: id, title: String(turns[0].question.prefix(80)), updated: Date(), turns: turns)
+        chats.removeAll { $0.id == id }
+        chats.insert(saved, at: 0)
+        ChatHistory.save(chats)
+    }
+
+    func openChat(_ id: UUID) {
+        guard let saved = chats.first(where: { $0.id == id }) else { return }
+        askTask?.cancel()
+        saveChat()
+        asking = false
+        chat = saved.turns.map { t in
+            var turn = ChatTurn(question: t.question)
+            turn.answer = t.answer; turn.thinking = t.thinking; turn.cut = t.cut; turn.state = .done
+            return turn
+        }
+        chatID = id
+    }
+
+    func deleteChat(_ id: UUID) {
+        chats.removeAll { $0.id == id }
+        ChatHistory.save(chats)
+        if chatID == id { askTask?.cancel(); chat = []; chatID = nil; asking = false }
+    }
+
+    func clearHistory() {
+        chats = []
+        ChatHistory.erase()
+        askTask?.cancel(); chat = []; chatID = nil; asking = false
     }
 
     static func citations(in text: String) -> [Int] {

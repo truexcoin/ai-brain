@@ -5,6 +5,7 @@ struct AskPane: View {
     @Environment(BrainModel.self) private var brain
     @Environment(AppModel.self) private var app
     @State private var text = ""
+    @State private var showHistory = false
     @FocusState private var focused: Bool
 
     private let starters = ["What am I working on right now?", "What are my goals?", "What do my AIs know about my hobbies?"]
@@ -29,6 +30,24 @@ struct AskPane: View {
                                 }
                             }
                             .padding(.top, 6)
+                            if !brain.chats.isEmpty {
+                                Text("Recent Chats").font(.headline).padding(.top, 18)
+                                ForEach(brain.chats.prefix(5)) { c in
+                                    Button { brain.openChat(c.id) } label: {
+                                        HStack {
+                                            Image(systemName: "bubble.left").foregroundStyle(.secondary)
+                                            Text(c.title).lineLimit(1)
+                                            Spacer()
+                                            Text(c.updated, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.tertiary)
+                                        }
+                                        .contentShape(.rect)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                if brain.chats.count > 5 {
+                                    Button("Show All Chats") { showHistory = true }.buttonStyle(.link)
+                                }
+                            }
                         }
                         .padding(.top, 60)
                     }
@@ -77,6 +96,14 @@ struct AskPane: View {
         }
         .toolbar {
             ToolbarItem {
+                Button { showHistory.toggle() } label: { Label("History", systemImage: "clock.arrow.circlepath") }
+                    .disabled(brain.chats.isEmpty)
+                    .help("Your past chats")
+                    .popover(isPresented: $showHistory, arrowEdge: .bottom) {
+                        ChatHistoryList { showHistory = false }
+                    }
+            }
+            ToolbarItem {
                 Button { brain.newChat() } label: { Label("New Chat", systemImage: "square.and.pencil") }
                     .disabled(brain.chat.isEmpty || brain.asking)
                     .help("Start a new chat")
@@ -91,6 +118,63 @@ struct AskPane: View {
         guard !q.isEmpty, !brain.asking else { return }
         text = ""
         Task { await brain.ask(q) }
+    }
+}
+
+/// Past chats, newest first: click one to carry on with it.
+struct ChatHistoryList: View {
+    @Environment(BrainModel.self) private var brain
+    var close: () -> Void
+    @State private var confirmClear = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Chats").font(.headline)
+                Spacer()
+                Button("Clear History", role: .destructive) { confirmClear = true }
+                    .buttonStyle(.link)
+                    .disabled(brain.chats.isEmpty)
+            }
+            .padding(12)
+            Divider()
+            if brain.chats.isEmpty {
+                Text("No saved chats.").foregroundStyle(.secondary).padding(12)
+            } else {
+                List {
+                    ForEach(brain.chats) { c in
+                        HStack(spacing: 8) {
+                            Button {
+                                brain.openChat(c.id)
+                                close()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(c.title).lineLimit(2)
+                                    Text("\(c.turns.count) \(c.turns.count == 1 ? "question" : "questions"), \(c.updated.formatted(.relative(presentation: .named)))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(.rect)
+                            }
+                            .buttonStyle(.plain)
+                            Button { brain.deleteChat(c.id) } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                                .help("Delete this chat")
+                        }
+                        .padding(.vertical, 3)
+                        .listRowBackground(brain.chatID == c.id ? Color(hex: "#a597ff").opacity(0.15) : Color.clear)
+                    }
+                }
+                .listStyle(.plain)
+            }
+        }
+        .frame(width: 340, height: 420)
+        .confirmationDialog("Delete all your saved chats?", isPresented: $confirmClear) {
+            Button("Clear History", role: .destructive) { brain.clearHistory(); close() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("They're kept only on this Mac. Your memories aren't touched.")
+        }
     }
 }
 

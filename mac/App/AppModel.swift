@@ -90,6 +90,7 @@ final class AppModel {
             _ = try? await api.request("POST", "api/app/unpair")
         }
         await MapBridge.forgetCookies()
+        ChatHistory.erase()     // the chats quote memories from this Brain
         Keychain.token = nil
         Shared.widgetToken = nil
         Shared.snapshot = nil

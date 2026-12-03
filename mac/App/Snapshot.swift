@@ -129,8 +129,82 @@ enum Snapshot {
         NSApp.terminate(nil)
     }
 
+    /// BRAIN_TEST_TIDY=1 with BRAIN_TEST_SERVER=<a demo server> and BRAIN_TEST_CHATS=<a scratch file>:
+    /// Tidy's Apply All and Ask's chat history. Never point it at a real Brain.
+    static func runTidyAndHistory(_ model: AppModel, _ brain: BrainModel) async {
+        func say(_ s: String) { print("TEST \(s)"); fflush(stdout) }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        await brain.load()
+        say("memories \(brain.memories.count)")
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_AUTO"] != nil {
+            UserDefaults.standard.set(true, forKey: "tidyAutoApply")
+            await brain.tidy()
+            UserDefaults.standard.removeObject(forKey: "tidyAutoApply")
+            say("auto apply on fresh data: \(brain.tidyNote ?? "-") memories \(brain.memories.count) left \(brain.tidyItems.count)")
+            window(TidyView().environment(brain), 800, 600, dir.appending(path: "tidy-auto.png"))
+            NSApp.terminate(nil)
+            return
+        }
+        await brain.tidy()
+        say("tidy suggestions \(brain.tidyItems.count) kinds \(brain.tidyItems.map(\.kind)) removes \(BrainModel.removes(brain.tidyItems)) error \(brain.tidyError ?? "none")")
+        // An overlapping suggestion (must be skipped) and a forget (must be applied).
+        if let merge = brain.tidyItems.first(where: { $0.kind == "merge" }),
+           let overlap = TidySuggestion(["kind": "update", "ids": [merge.ids[1]], "reason": "overlap", "content": "x", "category": "person"]) {
+            brain.tidyItems.append(overlap)
+        }
+        let used = Set(brain.tidyItems.flatMap(\.ids))
+        if let spare = brain.memories.first(where: { !used.contains($0.id) }),
+           let forget = TidySuggestion(["kind": "forget", "ids": [spare.id], "reason": "test forget", "content": "", "category": ""]) {
+            brain.tidyItems.append(forget)
+        }
+        say("with test extras: \(brain.tidyItems.map(\.kind)) removes \(BrainModel.removes(brain.tidyItems))")
+        window(TidyView().environment(brain), 800, 900, dir.appending(path: "tidy-before.png"))
+        let before = brain.memories.count
+        await brain.applyAll()
+        say("apply all: \(brain.tidyNote ?? "-") memories \(before) -> \(brain.memories.count) left \(brain.tidyItems.count) error \(brain.tidyError ?? "none")")
+        window(TidyView().environment(brain), 800, 900, dir.appending(path: "tidy-after.png"))
+        UserDefaults.standard.set(true, forKey: "tidyAutoApply")
+        await brain.tidy()
+        say("auto apply: \(brain.tidyNote ?? "-") memories \(brain.memories.count) left \(brain.tidyItems.count)")
+        UserDefaults.standard.removeObject(forKey: "tidyAutoApply")
+
+        say("chats at start \(brain.chats.count)")
+        await brain.ask("What am I building?")
+        await brain.ask("And what else?")
+        say("after 2 asks: chats \(brain.chats.count) turns \(brain.chats.first?.turns.count ?? 0) title \(brain.chats.first?.title ?? "-")")
+        brain.newChat()
+        await brain.ask("What are my goals?")
+        say("after new chat: chats \(brain.chats.count) order \(brain.chats.map(\.title))")
+        let first = brain.chats.last!.id
+        brain.openChat(first)
+        say("opened: turns on screen \(brain.chat.count) all done \(brain.chat.allSatisfy { $0.state == .done })")
+        await brain.ask("One more?")
+        say("continued: chats \(brain.chats.count) turns \(brain.chats.first?.turns.count ?? 0) same id \(brain.chats.first?.id == first)")
+        let reloaded = ChatHistory.load()
+        say("on disk: chats \(reloaded.count) turns \(reloaded.map(\.turns.count))")
+        if let f = ProcessInfo.processInfo.environment["BRAIN_TEST_CHATS"] {
+            let perms = (try? FileManager.default.attributesOfItem(atPath: f)[.posixPermissions] as? Int) ?? -1
+            say("file perms \(String(perms, radix: 8))")
+        }
+        brain.newChat()
+        window(AskPane().environment(brain).environment(model), 900, 700, dir.appending(path: "ask-empty-history.png"))
+        brain.openChat(first)
+        window(AskPane().environment(brain).environment(model), 900, 700, dir.appending(path: "ask-opened.png"))
+        window(ChatHistoryList(close: {}).environment(brain), 340, 420, dir.appending(path: "history-list.png"))
+        brain.deleteChat(first)
+        say("deleted open chat: chats \(brain.chats.count) chat on screen \(brain.chat.count)")
+        brain.clearHistory()
+        say("cleared: chats \(brain.chats.count) on disk \(ChatHistory.load().count)")
+        say("SNAPSHOTS \(dir.path)")
+        NSApp.terminate(nil)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
         if localTest { return await runLocal(model, brain) }
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_TIDY"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
+            return await runTidyAndHistory(model, brain)
+        }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_UPDATE"] != nil { return await runUpdate() }
         if let f = ProcessInfo.processInfo.environment["BRAIN_TEST_IMPORT"], ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
             return await runImport(brain, files: f.split(separator: ":").map(String.init))
