@@ -93,6 +93,7 @@ enum Snapshot {
             while model.working { try? await Task.sleep(for: .milliseconds(300)) }
             say("\((f as NSString).lastPathComponent): items \(model.items.count) secret \(model.items.filter(\.secret).count) dupe \(model.items.filter(\.dupe).count) chosen \(model.chosenCount) note \(model.done ?? "-") error \(model.error ?? "none") \(Int(Date().timeIntervalSince(t)))s")
             for i in model.items { say("   [\(i.topic)] \(i.memory)\(i.secret ? " (secret)" : "")\(i.dupe ? " (dupe)" : "")") }
+            for f in model.skippedFiles { say("   skipped \(f)") }
             if n == 0 { window(ImportView(model: model).environment(brain), 900, 1000, dir.appending(path: "import-results.png")) }
             let before = brain.memories.count
             await model.save(brain: brain)

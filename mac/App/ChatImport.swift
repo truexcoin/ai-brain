@@ -26,6 +26,7 @@ struct ChatDigest: Sendable {
     var oldestUsed: Date?
     var parts: [String] = []        // each one Claude request
     var links: [URL] = []           // web links in the user's own messages, newest first
+    var files = 0                   // documents in the parts (from a folder), as <file> blocks
 }
 
 enum ChatImportError: LocalizedError {
@@ -51,7 +52,7 @@ enum ChatImport {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         guard size < 1_000_000_000 else { throw ChatImportError.tooBig }
         if url.pathExtension.lowercased() == "zip" { return (nil, try readZip(url)) }
-        guard let data = try? Data(contentsOf: url) else { throw ChatImportError.unreadable }
+        guard let data = try? Data(contentsOf: url), !data.prefix(8192).contains(0) else { throw ChatImportError.unreadable }
         if let json = try? JSONSerialization.jsonObject(with: data) {
             if let digest = digest(conversations: json, memories: [], instructions: nil) { return (nil, digest) }
         }
@@ -66,6 +67,15 @@ enum ChatImport {
     }
 
     private static func readZip(_ zip: URL) throws -> ChatDigest {
+        let (conversations, memories) = try exportContents(zip)
+        guard let digest = digest(conversations: conversations, memories: memories, instructions: nil) else {
+            throw ChatImportError.empty
+        }
+        return digest
+    }
+
+    /// The chats and saved memories inside an export .zip.
+    static func exportContents(_ zip: URL) throws -> (conversations: [Any], memories: [String]) {
         let dir = FileManager.default.temporaryDirectory.appending(path: "brain-import-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -92,10 +102,7 @@ enum ChatImport {
                 conversations += list
             }
         }
-        guard let digest = digest(conversations: conversations, memories: memories, instructions: nil) else {
-            throw ChatImportError.empty
-        }
-        return digest
+        return (conversations, memories)
     }
 
     private static func collectStrings(_ v: Any, into out: inout [String]) {
@@ -113,7 +120,7 @@ enum ChatImport {
     private struct Chat { var date: Date?; var title: String; var said: [String] }
 
     /// Understands ChatGPT's and Claude's conversations.json. Returns nil if it's neither.
-    static func digest(conversations json: Any, memories: [String], instructions: String?) -> ChatDigest? {
+    static func digest(conversations json: Any, memories: [String], instructions: String?, maxParts: Int = maxParts) -> ChatDigest? {
         let list = json as? [Any] ?? []
         var chats: [Chat] = [], app = "", custom: (Double, String)?
         let iso = ISO8601DateFormatter(), isoFrac = ISO8601DateFormatter()

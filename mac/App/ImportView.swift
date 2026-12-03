@@ -1,5 +1,6 @@
-// Import: bring in what ChatGPT or Claude already knows. Drop a data export (or the reply to the
-// import prompt), choose which memories to keep, then Import. Nothing is saved before that.
+// Import: bring in what ChatGPT or Claude already knows, or what the user's files say about them.
+// Drop a data export, files or folders (or paste the reply to the import prompt), choose which
+// memories to keep, then Import. Nothing is saved before that.
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -18,8 +19,13 @@ final class ImportModel {
     private var job: Task<Void, Never>?
 
     var chosenCount: Int { items.filter { $0.chosen && !$0.secret }.count }
+    var skippedFiles: [String] = []      // names only, for the test harness
 
-    func open(_ url: URL, brain: BrainModel) {
+    func open(_ url: URL, brain: BrainModel) { open([url], brain: brain) }
+
+    func open(_ urls: [URL], brain: BrainModel) {
+        guard let url = urls.first else { return }
+        if FolderImport.needsBatch(urls) { return openBatch(urls, brain: brain) }
         let existing = Set(brain.memories.map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         let notes = Self.notes(brain.memories)
         let topics = Self.topics(brain)
@@ -37,6 +43,37 @@ final class ImportModel {
         }
     }
 
+    /// Folders, several items, or documents: read them all, then one Claude pass over the lot.
+    private func openBatch(_ urls: [URL], brain: BrainModel) {
+        let existing = Set(brain.memories.map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let notes = Self.notes(brain.memories)
+        let topics = Self.topics(brain)
+        start { [weak self] in
+            guard let self else { return }
+            self.status = "Looking through \(urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) items")…"
+            let task = Task.detached {
+                await FolderImport.read(urls) { done, total in
+                    await MainActor.run { [weak self] in
+                        guard let self, self.working else { return }
+                        self.status = done == 0 ? "Reading \(total) \(total == 1 ? "file" : "files")…" : "Reading \(done) of \(total) files…"
+                    }
+                }
+            }
+            let batch = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            if Task.isCancelled { return }
+            self.skippedFiles = batch.skippedNames
+            let ready = ChatImport.items(batch.replies, existing: existing)
+            if batch.digest.parts.isEmpty {
+                if ready.isEmpty {
+                    self.error = batch.read == 0 ? "Brain found no files it can read there. " + batch.note
+                        : batch.note + "There was nothing in them for Claude to read."
+                } else { self.show(ready, note: batch.note) }
+                return
+            }
+            await self.extract(batch.digest, existing: existing, notes: notes, topics: topics, ready: batch.replies, readNote: batch.note)
+        }
+    }
+
     func readReply(brain: BrainModel) {
         let existing = Set(brain.memories.map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         let found = ChatImport.parseReply(reply, existing: existing)
@@ -48,24 +85,26 @@ final class ImportModel {
         }
     }
 
-    private func extract(_ d: ChatDigest, existing: Set<String>, notes: String, topics: String) async {
+    private func extract(_ d: ChatDigest, existing: Set<String>, notes: String, topics: String,
+                         ready: [(topic: String, memory: String)] = [], readNote: String = "") async {
         let engine = ClaudeEngine.shared
         guard engine.on else {
-            error = "Reading a chat export needs Claude. Choose Claude Code or an API key in Settings, then try again."
+            error = "Reading \(d.files > 0 ? "files" : "a chat export") needs Claude. Choose Claude Code or an API key in Settings, then try again."
             return
         }
         guard engine.left >= 1 else { error = BrainModel.claudeError("daily_limit"); return }
         let parts = Array(d.parts.prefix(max(1, min(d.parts.count, engine.left))))
-        var raw: [(topic: String, memory: String)] = []
+        var raw: [(topic: String, memory: String)] = ready
         let found = d.conversations > 0 ? "Found \(d.conversations) \(d.app) \(d.conversations == 1 ? "chat" : "chats"). " : ""
+        let what = d.files == 0 ? "what you wrote" : d.conversations > 0 ? "your chats and files" : "your files"
         for (i, part) in parts.enumerated() {
             if Task.isCancelled { return }
-            status = found + "Claude is reading what you wrote" + (parts.count > 1 ? " (part \(i + 1) of \(parts.count))…" : "…")
+            status = found + "Claude is reading \(what)" + (parts.count > 1 ? " (part \(i + 1) of \(parts.count))…" : "…")
             do {
-                raw += try await engine.extractFacts(part, notes: notes, topics: topics)
+                raw += try await engine.extractFacts(part, notes: notes, topics: topics, files: d.files > 0)
             } catch let f as ClaudeFailure {
                 if Task.isCancelled { return }
-                if raw.isEmpty { error = BrainModel.claudeError(f.code); return }
+                if raw.count == ready.count { error = readNote + BrainModel.claudeError(f.code); return }
                 break   // keep what earlier parts found
             } catch { return }
         }
@@ -81,7 +120,8 @@ final class ImportModel {
         }
         if Task.isCancelled { return }
         if items.isEmpty {
-            error = "Claude didn't find anything lasting about you in that \(d.app == "your file" ? "file" : "export") that your Brain doesn't already know."
+            let source = d.files > 0 ? "those files" : d.app == "your file" ? "that file" : "that export"
+            error = readNote + "Claude didn't find anything lasting about you in \(source) that your Brain doesn't already know."
             return
         }
         var note = ""
@@ -89,7 +129,7 @@ final class ImportModel {
             let since = d.oldestUsed.map { " (back to \($0.formatted(date: .abbreviated, time: .omitted)))" } ?? ""
             note = "Claude read your newest \(d.used) of \(d.conversations) chats\(since). "
         }
-        show(items, note: note + linkNote)
+        show(items, note: readNote + note + linkNote)
     }
 
     /// Opens the links found in the user's messages and asks Claude for facts about the user in them.
@@ -162,7 +202,7 @@ final class ImportModel {
 
     func reset() {
         stop()
-        items = []; error = nil; done = nil; reply = ""
+        items = []; error = nil; done = nil; reply = ""; skippedFiles = []
     }
 
     private func start(_ work: @escaping @MainActor () async -> Void) {
@@ -202,8 +242,8 @@ struct ImportView: View {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 8) {
                     Image(systemName: "square.and.arrow.down.on.square").font(.system(size: 30)).foregroundStyle(Color(hex: "#a597ff"))
-                    Text("Import from Claude or ChatGPT").font(.largeTitle.bold())
-                    Text("Bring in what your other AIs already know about you. You choose what to keep, and nothing is saved until you click Import.")
+                    Text("Import from Claude, ChatGPT or Your Files").font(.largeTitle.bold())
+                    Text("Bring in what your other AIs already know about you, or what your notes and documents say. You choose what to keep, and nothing is saved until you click Import.")
                         .foregroundStyle(.secondary)
                 }
                 if model.items.isEmpty { sources } else { results }
@@ -229,23 +269,27 @@ struct ImportView: View {
         }
         .background(SpaceBackground().opacity(0.6).ignoresSafeArea())
         .navigationTitle("Import")
-        .fileImporter(isPresented: $choosing,
-                      allowedContentTypes: [.zip, .json, .plainText, UTType(filenameExtension: "md") ?? .plainText]) { result in
-            if case .success(let url) = result { model.open(url, brain: brain) }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: Self.types, allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result, !urls.isEmpty { model.open(urls, brain: brain) }
         }
     }
+
+    private static let types: [UTType] = [.folder, .zip, .json, .text, .pdf, .rtf, .rtfd, .html, .commaSeparatedText]
+        + ["md", "docx", "doc", "odt", "log"].compactMap { UTType(filenameExtension: $0) }
 
     // MARK: Where the memories come from
 
     private var sources: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Upload your chat export").font(.title3.bold())
+                Text("Upload your chat export or files").font(.title3.bold())
                 VStack(spacing: 10) {
-                    Image(systemName: "doc.zipper").font(.system(size: 30)).foregroundStyle(.secondary)
-                    Text("Drop your ChatGPT or Claude export here").font(.headline)
-                    Text("The .zip as it came, or conversations.json from inside it").font(.callout).foregroundStyle(.secondary)
-                    Button("Choose File…") { choosing = true }
+                    Image(systemName: "folder").font(.system(size: 30)).foregroundStyle(.secondary)
+                    Text("Drop files or folders here").font(.headline)
+                    Text("Your ChatGPT or Claude export (the .zip as it came), or notes and documents: text, Markdown, PDF, Word and web pages")
+                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 20)
+                    Button("Choose Files or Folders…") { choosing = true }
                         .buttonStyle(.glassProminent).controlSize(.large)
                         .disabled(model.working)
                 }
@@ -256,8 +300,8 @@ struct ImportView: View {
                     .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
                     .foregroundStyle(dropping ? Color(hex: "#a597ff") : .white.opacity(0.2)))
                 .dropDestination(for: URL.self) { urls, _ in
-                    guard let url = urls.first, !model.working else { return false }
-                    model.open(url, brain: brain)
+                    guard !urls.isEmpty, !model.working else { return false }
+                    model.open(urls, brain: brain)
                     return true
                 } isTargeted: { dropping = $0 }
                 VStack(alignment: .leading, spacing: 4) {
@@ -268,8 +312,8 @@ struct ImportView: View {
                 }
                 Toggle(isOn: $model.readLinks) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Also read the web pages you linked in your chats")
-                        Text("Brain opens up to \(LinkReader.maxLinks) of the newest links from your own messages, without your logins, and skips anything on your home network or with a password or token in it. Those sites see a visit from this Mac.")
+                        Text("Also read the web pages linked in your chats and files")
+                        Text("Brain opens up to \(LinkReader.maxLinks) of the newest links from your own messages and files, without your logins, and skips anything on your home network or with a password or token in it. Those sites see a visit from this Mac.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -313,12 +357,12 @@ struct ImportView: View {
 
     @ViewBuilder private var claudeNote: some View {
         if ClaudeEngine.shared.on {
-            Label("Brain sends what you wrote in those chats to Claude (\(ClaudeEngine.shared.source == .apiKey ? "with your API key" : "through your Claude Code")) to pick out lasting facts. Your account details in the export are never read.",
+            Label("Brain sends what you wrote in those chats, and the text of your files, to Claude (\(ClaudeEngine.shared.source == .apiKey ? "with your API key" : "through your Claude Code")) to pick out lasting facts. Your account details in the export are never read. Brain skips hidden files, links, files over 25 MB and anything that looks like a password or key, and reads at most \(FolderImport.maxFiles.formatted()) files.",
                   systemImage: "lock.shield")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         } else {
             HStack {
-                Label("Reading an export needs Claude. Choose Claude Code or an API key in Settings.", systemImage: "info.circle")
+                Label("Reading an export or files needs Claude. Choose Claude Code or an API key in Settings.", systemImage: "info.circle")
                     .font(.caption).foregroundStyle(Color(hex: "#ffb25c"))
                 SettingsLink { Text("Open Settings") }.controlSize(.small)
             }

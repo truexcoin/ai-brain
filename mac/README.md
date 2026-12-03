@@ -22,13 +22,20 @@ It works two ways, chosen on the first screen:
   see it on the map.
 - **Tidy**: Claude suggests merges, clearer wording and better topics. Nothing changes until you
   click Apply.
-- **Import**: drop the data export from ChatGPT or Claude (the .zip they email you) and Claude picks
-  out lasting facts about you from what you wrote, or paste another AI's reply to the import prompt.
-  You tick what to keep; nothing is saved until you click Import. Only your own messages (and any
-  saved memories or custom instructions in the export) are read, newest first, using at most 3 of
-  the day's Claude requests. Account details in the export are never unpacked.
-  With "Also read the web pages you linked" on, it also opens up to 40 of the newest links from your
-  own messages (never the AI's replies) and keeps facts about you from them. Those pages are opened
+- **Import**: drop the data export from ChatGPT or Claude (the .zip they email you), or any files
+  or folders of notes and documents, and Claude picks out lasting facts about you. Or paste another
+  AI's reply to the import prompt. You tick what to keep; nothing is saved until you click Import.
+  From an export only your own messages (and any saved memories or custom instructions) are read,
+  newest first. Account details in the export are never unpacked. Folders are read on this Mac:
+  text, Markdown, CSV, JSON, web pages, RTF, Word, OpenDocument and PDF files, newest first, up to
+  8,000 characters from each. Brain doesn't follow links or aliases, skips hidden files, folders like
+  .git, node_modules and Library, files over 25 MB, media and anything that looks like a password or
+  key (.env, .pem, .key, SSH keys, credentials, keychains, databases, a key inside the text), and
+  stops after 2,000 files. Files written by other people are read with care: Claude keeps only
+  facts clearly about you. An import uses at most 3 of the day's Claude requests, plus one for
+  linked pages.
+  With "Also read the web pages linked" on, it also opens up to 40 of the newest links from your
+  own messages and files (never the AI's replies) and keeps facts about you from them. Those pages are opened
   without cookies or logins, never on this Mac or your local network (checked again on every
   redirect), and links carrying a token, key or password are skipped.
 - **To-do**: a to-do list stored in the Brain. Claude and ChatGPT can add, finish and change tasks in
