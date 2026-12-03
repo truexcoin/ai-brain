@@ -28,6 +28,15 @@ enum Brain {
 
     static var hasServer: Bool { server.host() != "invalid.example" }
 
+    /// Saves the address this copy uses, so it survives an update to a build without one built in
+    /// (the public download has none). Called at launch and before installing an update.
+    static func rememberServer() {
+        let d = UserDefaults(suiteName: group)
+        guard d?.string(forKey: "server") == nil, let s = Bundle.main.object(forInfoDictionaryKey: "BrainServer") as? String,
+              let u = URL(string: s), u.scheme == "https", u.host() != nil else { return }
+        d?.set(u.absoluteString.hasSuffix("/") ? u.absoluteString : u.absoluteString + "/", forKey: "server")
+    }
+
     /// Saves the address typed at sign-in. Returns nil unless it's an https address.
     static func setServer(_ text: String) -> URL? {
         var t = text.trimmingCharacters(in: .whitespacesAndNewlines)

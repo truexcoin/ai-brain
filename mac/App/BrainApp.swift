@@ -11,6 +11,8 @@ struct BrainApp: App {
         // "This Mac" mode: every request the app makes is answered inside the app.
         BrainAPI.local = { method, path, body in try await LocalBrain.shared.handle(method, path, body) }
         signal(SIGPIPE, SIG_IGN)       // a Claude Code that exits early must not take the app with it
+        Brain.rememberServer()
+        Updater.cleanUp()
         ClaudeEngine.warmUp()
     }
 

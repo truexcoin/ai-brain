@@ -123,6 +123,7 @@ final class Updater {
             try Self.verify(newApp, version: release.version)
 
             status = "Installing…"
+            Brain.rememberServer()
             let target = Self.installTarget
             _ = try FileManager.default.replaceItemAt(target, withItemAt: newApp, backupItemName: nil, options: [])
             status = "Restarting…"
@@ -136,6 +137,15 @@ final class Updater {
         } catch {
             self.error = "Couldn't install the update. Make sure Brain is in your Applications folder and try again."
             status = nil
+        }
+    }
+
+    /// Removes downloads left by an update that restarted before it could tidy up.
+    nonisolated static func cleanUp() {
+        let tmp = FileManager.default.temporaryDirectory
+        for u in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? []
+        where u.lastPathComponent.hasPrefix("brain-update-") {
+            try? FileManager.default.removeItem(at: u)
         }
     }
 

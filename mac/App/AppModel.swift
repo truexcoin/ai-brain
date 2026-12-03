@@ -7,7 +7,9 @@ import WidgetKit
 
 @Observable @MainActor
 final class AppModel {
-    var connected = Brain.isLocal ? Keychain.get("connector-dashboard") != nil : Keychain.token != nil
+    // Through a website, the app needs both its key and the website's address; with no address it
+    // shows the sign-in screen (which asks for one) instead of failing to reach the Brain.
+    var connected = Brain.isLocal ? Keychain.get("connector-dashboard") != nil : (Keychain.token != nil && Brain.hasServer)
     var tasks: [BrainTask] = []
     var done: [BrainTask] = []
     var loaded = false
