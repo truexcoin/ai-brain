@@ -17,6 +17,7 @@ struct Memory: Codable, Identifiable, Hashable, Sendable {
     var sourceName: String {
         switch source.lowercased() {
         case "chatgpt": "ChatGPT"
+        case "perplexity": "Perplexity"
         case "claude-code": "Claude Code"
         case "mac": "Mac"
         default: source.replacingOccurrences(of: "-", with: " ").capitalized

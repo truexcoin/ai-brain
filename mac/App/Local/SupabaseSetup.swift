@@ -1,6 +1,6 @@
 // Sets up a Brain on the user's own free Supabase account, the same steps as setup.sh:
 // a project, the database (supabase/schema.sql), the connector (supabase/functions/brain/index.ts)
-// and a key each for Claude, ChatGPT and this app. Both files ship inside the app.
+// and a key each for Claude, ChatGPT, Perplexity and this app. Both files ship inside the app.
 //
 // The Supabase access token the user pastes is used only during setup and is never saved.
 import CryptoKit
@@ -204,7 +204,7 @@ final class SetupModel {
             steps[.keys] = false
             let base = "https://\(ref).supabase.co/functions/v1/brain/"
             var rows: [String] = []
-            for label in ["claude", "chatgpt", "dashboard"] {
+            for label in ["claude", "chatgpt", "perplexity", "dashboard"] {
                 var url = Keychain.get("connector-\(label)") ?? ""
                 if !url.hasPrefix(base) {
                     url = base + Self.randomKey(32) + "/mcp"

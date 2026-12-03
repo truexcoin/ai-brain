@@ -10,6 +10,7 @@
 !/dashboard.sh
 !/setup.sh
 !/tools/
+!/perplexity/
 !/CLAUDE.md
 !/.claude/
 /.claude/*

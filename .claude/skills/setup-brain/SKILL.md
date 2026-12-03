@@ -25,7 +25,10 @@ that need them, run it, and hand over the result. Keep the user's keys out of th
 5. **Never print, read aloud or `cat` `my-connectors.txt`, `connector-url.txt` or `brain.env`.** They
    hold the connector keys and the Anthropic key. Tell the user to open `my-connectors.txt` themselves
    and paste the "claude" address into Claude (Settings > Connectors > Add custom connector) and the
-   "chatgpt" address into ChatGPT (developer mode, Apps & Connectors, no authentication).
+   "chatgpt" address into ChatGPT (developer mode, Apps & Connectors, no authentication). For
+   Perplexity, setup writes `Brain-for-Perplexity.zip` (it holds the "perplexity" key, so don't open
+   or print it either): they upload it in Perplexity under Plugins > Add custom > Upload plugin or
+   skill, connect "brain", then delete the zip.
 6. **Claude for Ask and Tidy (optional).** Don't ask for the Anthropic key in chat. Tell the user to
    run `./setup.sh --claude-key` in their own terminal window and paste the key when it asks.
 7. **Dashboard.** Start it with `./dashboard.sh` in the background and tell them it's at

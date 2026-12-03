@@ -84,7 +84,7 @@ final class AppModel {
     func signOut() async {
         if Brain.isLocal {
             // Forget this Mac's copies of the connector addresses. The Brain itself is untouched.
-            for k in ["claude", "chatgpt", "dashboard"] { Keychain.set("connector-\(k)", nil) }
+            for k in ["claude", "chatgpt", "perplexity", "dashboard"] { Keychain.set("connector-\(k)", nil) }
             Brain.isLocal = false
         } else {
             _ = try? await api.request("POST", "api/app/unpair")

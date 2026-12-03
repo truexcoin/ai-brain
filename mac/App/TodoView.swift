@@ -217,6 +217,7 @@ struct TaskRow: View {
         switch task.source?.lowercased() {
         case "claude", "claude-code": "Claude"
         case "chatgpt": "ChatGPT"
+        case "perplexity": "Perplexity"
         default: nil
         }
     }

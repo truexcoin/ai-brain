@@ -1,6 +1,7 @@
 // The first thing a new user sees: set up a Brain on this Mac (no server), use a Brain made with
 // setup.sh, or connect to a Brain dashboard website.
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct WelcomeView: View {
     @Environment(AppModel.self) private var model
@@ -192,7 +193,7 @@ private struct RunningStep: View {
     @Bindable var setup: SetupModel
     private let names: [(SetupModel.Step, String)] = [
         (.project, "Making your Supabase project"), (.database, "Setting up the database"),
-        (.connector, "Putting your connector online"), (.keys, "Making keys for Claude, ChatGPT and this app"),
+        (.connector, "Putting your connector online"), (.keys, "Making keys for Claude, ChatGPT, Perplexity and this app"),
         (.check, "Checking it all answers"),
     ]
 
@@ -322,17 +323,13 @@ struct ConnectorAddresses: View {
                         }
                         Spacer()
                         Button(copied == key ? "Copied" : "Copy Address") {
-                            // Marked concealed so clipboard managers and history tools skip it.
-                            let pb = NSPasteboard.general
-                            pb.clearContents()
-                            pb.declareTypes([.string, NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")], owner: nil)
-                            pb.setString(url, forType: .string)
-                            pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+                            copyConcealed(url)
                             copied = key
                         }
                     }
                 }
             }
+            PerplexityRow(copied: $copied)
             if Keychain.get("connector-claude") != nil, ClaudeEngine.claudeCodePath() != nil {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -351,6 +348,93 @@ struct ConnectorAddresses: View {
                 .font(.caption).foregroundStyle(.tertiary)
         }
     }
+}
+
+/// Perplexity takes a plugin zip (the skill plus the connector), or the plain address as an MCP connector.
+private struct PerplexityRow: View {
+    @Binding var copied: String?
+    @Environment(\.openURL) private var openURL
+    @State private var address = PerplexityPlugin.address
+    @State private var note: String?
+    @State private var asking = false
+    @State private var token = ""
+    @State private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Perplexity").font(.headline)
+                    Text(note ?? (address == nil
+                        ? "Make a key for Perplexity first. You'll need a Supabase access token once."
+                        : "Save the plugin, then upload it in Perplexity: Plugins > Add custom > Upload plugin or skill."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if let address {
+                    Button("Save Plugin…") { Task { await savePlugin(address) } }.disabled(busy)
+                    Button(copied == "perplexity" ? "Copied" : "Copy Address") {
+                        copyConcealed(address)
+                        copied = "perplexity"
+                    }
+                } else if !asking {
+                    Button("Make a Key…") { asking = true; note = nil }
+                }
+            }
+            if asking && address == nil {
+                HStack {
+                    SecureField("Supabase access token (sbp_…)", text: $token)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { Task { await makeKey() } }
+                    Button("Get a Token") { openURL(URL(string: "https://supabase.com/dashboard/account/tokens")!) }
+                    Button("Cancel") { asking = false; token = "" }.disabled(busy)
+                    Button(busy ? "Making…" : "Make Key") { Task { await makeKey() } }
+                        .disabled(busy || token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                Text("Used once to add the key to your Brain, then forgotten.")
+                    .font(.caption).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func makeKey() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            address = try await PerplexityPlugin.makeKey(token: token)
+            token = ""
+            asking = false
+            note = "Key made. Save the plugin, then upload it in Perplexity: Plugins > Add custom > Upload plugin or skill."
+        } catch {
+            note = error.localizedDescription
+        }
+    }
+
+    private func savePlugin(_ address: String) async {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = PerplexityPlugin.fileName
+        panel.allowedContentTypes = [.zip]
+        panel.message = "The plugin holds your Perplexity key. Delete it once it's uploaded."
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await PerplexityPlugin.save(address: address, to: dest)
+            note = "Saved \(dest.lastPathComponent). In Perplexity, open Plugins > Add custom > Upload plugin or skill, choose it and connect “brain”. Then delete the file: it holds your key."
+        } catch {
+            note = "Couldn't save the plugin: \(error.localizedDescription)"
+        }
+    }
+}
+
+/// Copies an address, marked concealed so clipboard managers and history tools skip it.
+func copyConcealed(_ s: String) {
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.declareTypes([.string, NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")], owner: nil)
+    pb.setString(s, forType: .string)
+    pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
 }
 
 private struct DoneStep: View {

@@ -88,10 +88,17 @@ sandboxed; the widget still is.
 
 ## Keys
 
-**On this Mac:** the three connector addresses (claude, chatgpt, dashboard) are in the login
+**On this Mac:** the connector addresses (claude, chatgpt, perplexity, dashboard) are in the login
 Keychain. The app uses the dashboard one. The widget gets only counts, dots and task titles through
 the app group, and ticks it finishes are handed to the app to send. Settings > Disconnect This Mac
 forgets the addresses on this Mac; your Brain and connectors keep working.
+
+**Perplexity:** Settings > Your Brain > Perplexity > Save Plugin… writes `Brain-for-Perplexity.zip`
+(only you can read it) with the brain-memory skill and the perplexity address. Upload it in
+Perplexity under Plugins > Add custom > Upload plugin or skill, then delete it: it holds the key.
+Brains set up before 1.6, or added with "Use a Brain I Already Have", have no perplexity key yet:
+Make a Key… asks once for a Supabase access token (never saved), adds the key's hash to
+`brain_keys`, and only then saves the address to the Keychain.
 
 **Through your dashboard:** signing in once pairs the Mac (`POST /api/app/pair`) and returns two keys:
 

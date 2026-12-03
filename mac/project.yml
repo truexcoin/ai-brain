@@ -13,8 +13,8 @@ settings:
     BRAIN_UPDATES: truexcoin/ai-brain         # GitHub repo whose releases the app updates from; empty = off
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.5"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "1.6"
+    CURRENT_PROJECT_VERSION: "7"
     ENABLE_HARDENED_RUNTIME: YES
 targets:
   Brain:
@@ -52,13 +52,15 @@ targets:
         ENABLE_APP_SANDBOX: NO
         ENABLE_USER_SCRIPT_SANDBOXING: NO
     postBuildScripts:
-      - name: Bundle the map page and the Supabase files
+      - name: Bundle the map page, the Supabase files and the Perplexity plugin
         basedOnDependencyAnalysis: false
         script: |
           set -e
           R="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
           mkdir -p "$R/web" "$R/supabase/functions/brain"
           rsync -a --delete --exclude .DS_Store "$SRCROOT/../web/" "$R/web/"
+          mkdir -p "$R/perplexity"
+          rsync -a --delete --exclude .DS_Store "$SRCROOT/../perplexity/" "$R/perplexity/"
           cp "$SRCROOT/../supabase/schema.sql" "$R/supabase/schema.sql"
           cp "$SRCROOT/../supabase/functions/brain/index.ts" "$R/supabase/functions/brain/index.ts"
     dependencies:

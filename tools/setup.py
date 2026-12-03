@@ -14,6 +14,7 @@ Files it writes here (none are ever committed; see .gitignore):
     .brain-setup.json      which project this folder uses
     my-connectors.txt      your connector addresses (secret: they work like passwords)
     connector-url.txt      the dashboard's own connector address
+    Brain-for-Perplexity.zip  the Brain plugin for Perplexity (holds its connector key)
     brain.env              the Anthropic key, if you add one
     .supabase-db-password  the database password of a project this made
 """
@@ -32,15 +33,20 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import importlib.util
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# setup.sh runs Python with -I, which leaves this folder off the import path, so load it by file.
+_spec = importlib.util.spec_from_file_location("perplexity_plugin", ROOT / "tools" / "perplexity_plugin.py")
+perplexity_plugin = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(perplexity_plugin)
 STATE = ROOT / ".brain-setup.json"
 CONNECTORS = ROOT / "my-connectors.txt"
 DASHBOARD_URL = ROOT / "connector-url.txt"
 ENV = ROOT / "brain.env"
 DB_PASSWORD = ROOT / ".supabase-db-password"
-LABELS = ("claude", "chatgpt", "dashboard")
+LABELS = ("claude", "chatgpt", "perplexity", "dashboard")
 REGIONS = ("us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "sa-east-1", "eu-west-1",
            "eu-west-2", "eu-west-3", "eu-central-1", "eu-central-2", "eu-north-1", "ap-south-1",
            "ap-southeast-1", "ap-southeast-2", "ap-northeast-1", "ap-northeast-2", "ap-east-1")
@@ -348,15 +354,18 @@ def main() -> None:
     check_connector(urls)
     claude_key(args)
     claude_code(args, urls)
+    plugin = perplexity_plugin.build(urls["perplexity"], perplexity_plugin.DEFAULT_OUT)
 
     print("\n✓ Your Brain is ready.\n")
     print("Connect your AIs with the addresses in my-connectors.txt (keep them secret):")
     print("  • Claude: Settings > Connectors > Add custom connector, paste the “claude” address.")
     print("  • ChatGPT: turn on developer mode (Settings, Apps & Connectors), create a connector with the")
     print("    “chatgpt” address and no authentication.")
+    print(f"  • Perplexity: Plugins > Add custom > Upload plugin or skill, choose {plugin.name}, then")
+    print("    connect “brain”. (Or add the “perplexity” address as a remote MCP connector, no authentication.)")
     if args.show_keys or (TTY and not args.yes):
         print()
-        for label in ("claude", "chatgpt"):
+        for label in ("claude", "chatgpt", "perplexity"):
             print(f"  {label}: {urls[label]}")
     print("\nTry it: tell one AI “remember that I'm learning the drums”, then ask another what you're learning.")
     if args.no_start:

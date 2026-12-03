@@ -50,7 +50,9 @@ up where it left off and keeps your keys. `./setup.sh --help` lists the options.
 of questions and runs the setup for you, without your keys passing through the chat.
 
 When it's done, paste the "claude" address from `my-connectors.txt` into Claude (Settings >
-Connectors > Add custom connector) and the "chatgpt" one into ChatGPT.
+Connectors > Add custom connector) and the "chatgpt" one into ChatGPT. For Perplexity, upload
+`Brain-for-Perplexity.zip` (Plugins > Add custom > Upload plugin or skill); see
+[Connect your AIs](#4-connect-your-ais).
 
 ## No server? Use the Mac app
 
@@ -109,6 +111,13 @@ from the `brain_keys` table.
 - **Claude**: Settings > Connectors > Add custom connector. Paste the address.
 - **ChatGPT**: turn on developer mode (in Settings, under Apps & Connectors), then create a
   connector with the address and no authentication.
+- **Perplexity**: make a key for it (`--new-key perplexity`), then run
+  `python3 tools/perplexity_plugin.py` and paste the address. It writes `Brain-for-Perplexity.zip`:
+  the Brain connector plus a skill that tells Perplexity when to recall, remember and manage your
+  to-dos. In Perplexity open **Plugins > Add custom > Upload plugin or skill**, choose the zip, then
+  connect "brain". Delete the zip afterwards, since it holds the key. (Skills need a plan with
+  Perplexity Computer. Without one, add the address under **Plugins > Add custom > Add MCP
+  connector > Remote**, with no authentication.)
 - **Anything else that speaks MCP** (Claude Code, Cursor and others): add it as a remote HTTP
   MCP server.
 
