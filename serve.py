@@ -558,7 +558,248 @@ sessions: Sessions
 limiter = Limiter()
 ai = None          # claude.Claude, or claude.FakeClaude in demo mode
 app_tokens = None  # AppTokens
+auto_tidy = None  # AutoTidy, or None on the public demo
 usage: claude.Usage
+
+
+def brain_memories() -> list[dict] | None:
+    """Every memory, straight from the Brain (or the local demo); None if it can't be reached."""
+    if demo is not None:
+        return demo.map()["memories"]
+    req = urllib.request.Request(BASE + "/api/memories", headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            rows = json.loads(r.read()).get("memories", [])
+    except Exception:  # noqa: BLE001
+        return None
+    return [m for m in rows if isinstance(m, dict) and isinstance(m.get("id"), int) and isinstance(m.get("content"), str)]
+
+
+def brain_send(method: str, path: str, body: dict | None = None) -> int:
+    """One change to the Brain (or the local demo). Returns the status code, 0 if unreachable."""
+    if demo is not None:
+        parts = path.strip("/").split("/")
+        if method == "POST":
+            return demo.create(body or {})[0]
+        mid = int(parts[-1])
+        return (demo.patch(mid, body or {}) if method == "PATCH" else demo.delete(mid))[0]
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+class AutoTidy:
+    """Auto Tidy: once a day, when turned on, asks Claude for Tidy suggestions and applies the merges
+    and rewordings itself. It never forgets a memory outright (those wait in the Tidy tab), removes at
+    most MAX_REMOVED memories a run, only touches memories that haven't changed since Claude read them,
+    and keeps what it changed for KEEP_DAYS so the last run can be undone. Logs counts, never text."""
+
+    EVERY = 24 * 3600        # between runs
+    RETRY = 3600             # after a run that couldn't happen (busy, daily limit, Brain unreachable)
+    MAX_REMOVED = 10
+    KEEP_DAYS = 30
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self.running = False
+        self.data: dict = {"on": False, "runs": [], "tried": ""}
+        if path and path.exists():
+            try:
+                saved = json.loads(path.read_text())
+                if isinstance(saved, dict) and isinstance(saved.get("runs"), list):
+                    self.data.update(saved)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _save(self) -> None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=self.KEEP_DAYS)).isoformat()
+        self.data["runs"] = [r for r in self.data["runs"] if r.get("when", "") >= cutoff][-30:]
+        if self.path:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.data))
+            os.chmod(tmp, 0o600)
+            tmp.replace(self.path)
+
+    def status(self) -> dict:
+        with self.lock:
+            runs = self.data["runs"]
+            last = runs[-1] if runs else None
+            out = {"on": bool(self.data.get("on")), "running": self.running, "available": bool(ai and ai.on),
+                   "maxRemoved": self.MAX_REMOVED, "last": None, "left": []}
+            if last:
+                out["last"] = {k: last.get(k) for k in ("when", "merged", "updated", "removed", "undone")}
+                out["last"]["canUndo"] = bool(last.get("changes")) and not last.get("undone")
+                out["left"] = last.get("left", [])
+            out["error"] = self.data.get("lastError")
+            out["checked"] = self.data.get("lastRun")
+            return out
+
+    def set_on(self, on: bool) -> None:
+        with self.lock:
+            self.data["on"] = on
+            self._save()
+
+    def clear_left(self) -> None:
+        with self.lock:
+            if self.data["runs"]:
+                self.data["runs"][-1]["left"] = []
+                self._save()
+
+    def due(self) -> bool:
+        with self.lock:
+            if not self.data.get("on") or self.running:
+                return False
+            now = time.time()
+            last_ok = datetime.fromisoformat(self.data["lastRun"]).timestamp() if self.data.get("lastRun") else 0
+            tried = datetime.fromisoformat(self.data["tried"]).timestamp() if self.data.get("tried") else 0
+            return now - last_ok >= self.EVERY and now - tried >= self.RETRY
+
+    def start(self) -> bool:
+        """Runs once in the background. False if a run is already going."""
+        with self.lock:
+            if self.running:
+                return False
+            self.running = True
+        threading.Thread(target=self._run_guarded, daemon=True).start()
+        return True
+
+    def _run_guarded(self) -> None:
+        try:
+            self._run()
+        except Exception as e:  # noqa: BLE001
+            sys.stderr.write(f"auto tidy: failed ({type(e).__name__})\n")
+        finally:
+            with self.lock:
+                self.running = False
+
+    def _finish(self, run: dict) -> None:
+        with self.lock:
+            self.data["tried"] = run["when"]
+            if run.get("error"):
+                # A run that couldn't happen is tried again in an hour; the last real run stays undoable.
+                self.data["lastError"] = {"when": run["when"], "error": run["error"]}
+            else:
+                self.data["lastRun"] = run["when"]
+                self.data.pop("lastError", None)
+                # A run that changed nothing doesn't replace the last one that did, so it stays undoable.
+                if run["changes"] or run["left"]:
+                    self.data["runs"].append(run)
+            self._save()
+        sys.stderr.write(f"auto tidy: merged {run.get('merged', 0)} updated {run.get('updated', 0)} "
+                         f"removed {run.get('removed', 0)} left {len(run.get('left', []))}"
+                         f"{' error ' + run['error'] if run.get('error') else ''}\n")
+
+    def _run(self) -> None:
+        run = {"when": datetime.now(timezone.utc).isoformat(timespec="seconds"), "merged": 0, "updated": 0,
+               "removed": 0, "changes": [], "left": [], "undone": False}
+        if not (ai and ai.on):
+            run["error"] = "claude_off"
+            return self._finish(run)
+        if not claude.SLOTS.acquire(blocking=False):
+            run["error"] = "busy"
+            return self._finish(run)
+        try:
+            seen = brain_memories()
+            if seen is None:
+                run["error"] = "unreachable"
+                return self._finish(run)
+            if not usage.take():
+                run["error"] = "daily_limit"
+                return self._finish(run)
+            try:
+                found = ai.tidy(seen)
+            except claude.ClaudeError as e:
+                run["error"] = e.code
+                return self._finish(run)
+        finally:
+            claude.SLOTS.release()
+
+        before = {m["id"]: m for m in seen}
+        now = brain_memories()
+        if now is None:
+            run["error"] = "unreachable"
+            return self._finish(run)
+        current = {m["id"]: m for m in now}
+        touched: set[int] = set()
+        for s in found:
+            ids = s["ids"]
+            unchanged = all(i in current and current[i]["content"] == before[i]["content"]
+                            and current[i]["category"] == before[i]["category"] for i in ids)
+            if not unchanged or touched & set(ids):
+                continue
+            removes = len(ids) - 1 if s["kind"] == "merge" else 0
+            if s["kind"] == "forget" or run["removed"] + removes > self.MAX_REMOVED:
+                run["left"].append(s)  # yours to decide, in the Tidy tab
+                continue
+            keep, rest = ids[0], ids[1:] if s["kind"] == "merge" else []
+            change = {"kind": s["kind"], "reason": s["reason"],
+                      "before": [{"id": i, "content": current[i]["content"], "category": current[i]["category"]} for i in ids],
+                      "after": {"content": s["content"], "category": s["category"]}, "deleted": []}
+            if brain_send("PATCH", f"/api/memories/{keep}", {"content": s["content"], "category": s["category"]}) != 200:
+                break
+            touched.update(ids)
+            for i in rest:
+                if brain_send("DELETE", f"/api/memories/{i}") in (204, 404):
+                    change["deleted"].append(i)
+            run["changes"].append(change)
+            run["removed"] += len(change["deleted"])
+            run["merged" if s["kind"] == "merge" else "updated"] += 1
+        self._finish(run)
+
+    def undo(self) -> dict:
+        """Puts back what the last run changed. Memories it removed are saved again (with new ids)."""
+        with self.lock:
+            if self.running:
+                return {"error": "busy"}
+            runs = self.data["runs"]
+            run = runs[-1] if runs else None
+            if run is None or not run.get("changes") or run.get("undone"):
+                return {"error": "nothing_to_undo"}
+            self.running = True
+        restored = already = failed = skipped = 0
+        now = {m["id"]: m for m in (brain_memories() or [])}
+        try:
+            for change in reversed(run["changes"]):
+                keep = change["before"][0]
+                cur = now.get(keep["id"])
+                if cur is not None and (cur["content"], cur["category"]) != (change["after"]["content"], change["after"]["category"]):
+                    skipped += 1  # edited since: leave your edit alone, but still bring back what was merged away
+                else:
+                    code = brain_send("PATCH", f"/api/memories/{keep['id']}",
+                                      {"content": keep["content"], "category": keep["category"]})
+                    if code == 404:
+                        code = brain_send("POST", "/api/memories", {"content": keep["content"], "category": keep["category"]})
+                    restored += code in (200, 201)
+                    already += code == 409
+                    failed += code not in (200, 201, 409)
+                for b in change["before"][1:]:
+                    if b["id"] not in change["deleted"]:
+                        continue
+                    code = brain_send("POST", "/api/memories", {"content": b["content"], "category": b["category"]})
+                    restored += code == 201
+                    already += code == 409
+                    failed += code not in (201, 409)
+        finally:
+            with self.lock:
+                run["undone"] = failed == 0
+                self.running = False
+                self._save()
+        sys.stderr.write(f"auto tidy: undo restored {restored} already {already} skipped {skipped} failed {failed}\n")
+        return {"restored": restored, "already": already, "skipped": skipped, "failed": failed}
+
+    def loop(self) -> None:
+        while True:
+            time.sleep(600)
+            if self.due():
+                self.start()
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -785,6 +1026,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._send_json(401, {"error": "signed_out"})
         if parsed.path in ("/api/ask", "/api/tidy", "/api/tasks/suggest") and self.command == "POST":
             return self._claude(parsed.path, body)
+        if parsed.path.startswith("/api/tidy/auto"):
+            return self._auto_tidy(parsed.path, body)
         if demo is not None:
             return self._demo(parsed, body)
         if not parsed.path.startswith(("/api/memories", "/api/search", "/api/tasks")):
@@ -810,16 +1053,38 @@ class Handler(SimpleHTTPRequestHandler):
 
     # --- Claude -----------------------------------------------------------------------------
 
-    def _memories(self) -> list[dict] | None:
-        if demo is not None:
-            return demo.map()["memories"]
-        req = urllib.request.Request(BASE + "/api/memories", headers={"Accept": "application/json"})
+    def _auto_tidy(self, path: str, body: bytes) -> None:
+        if auto_tidy is None:
+            return self._send_json(404, {"error": "not found"})
+        if path == "/api/tidy/auto" and self.command == "GET":
+            return self._send_json(200, auto_tidy.status())
+        if self.command != "POST":
+            return self._send_json(404, {"error": "not found"})
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                rows = json.loads(r.read()).get("memories", [])
-        except Exception:  # noqa: BLE001
-            return None
-        return [m for m in rows if isinstance(m, dict) and isinstance(m.get("id"), int) and isinstance(m.get("content"), str)]
+            payload = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            payload = None
+        if path == "/api/tidy/auto":
+            if not isinstance(payload, dict) or not isinstance(payload.get("on"), bool):
+                return self._send_json(400, {"error": "invalid"})
+            auto_tidy.set_on(payload["on"])
+            return self._send_json(200, auto_tidy.status())
+        if path == "/api/tidy/auto/run":
+            if not (ai and ai.on):
+                return self._send_json(503, {"error": "claude_off"})
+            if not auto_tidy.start():
+                return self._send_json(409, {"error": "busy"})
+            return self._send_json(202, auto_tidy.status())
+        if path == "/api/tidy/auto/undo":
+            result = auto_tidy.undo()
+            return self._send_json(409 if "error" in result else 200, {**result, "status": auto_tidy.status()})
+        if path == "/api/tidy/auto/seen":
+            auto_tidy.clear_left()
+            return self._send_json(204, None)
+        return self._send_json(404, {"error": "not found"})
+
+    def _memories(self) -> list[dict] | None:
+        return brain_memories()
 
     def _claude(self, path: str, body: bytes) -> None:
         if not (ai and ai.on):
@@ -994,7 +1259,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
-    global demo, BASE, sessions, ai, usage, app_tokens
+    global demo, BASE, sessions, ai, usage, app_tokens, auto_tidy
     if "--new-key" in sys.argv:
         # A connector key: printed once here, stored in the Brain only as its SHA-256.
         label = " ".join(a for a in sys.argv[1:] if not a.startswith("--"))[:60] or "connector"
@@ -1026,6 +1291,10 @@ def main() -> None:
     app_tokens = AppTokens(STATE_DIR / "app-tokens.json" if PUBLIC_HOST else None)
     ai = claude.FakeClaude() if DEMO else claude.Claude()
     usage = claude.Usage(STATE_DIR / "claude-usage.json" if PUBLIC_HOST else None, claude.DAILY_LIMIT)
+    # Auto Tidy changes the real Brain, so the public demo (a copy per visitor) doesn't have it.
+    auto_tidy = None if (DEMO and PUBLIC_HOST) else AutoTidy(STATE_DIR / "auto-tidy.json" if PUBLIC_HOST else None)
+    if auto_tidy is not None:
+        threading.Thread(target=auto_tidy.loop, daemon=True).start()
 
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     server.daemon_threads = True

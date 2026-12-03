@@ -986,7 +986,7 @@ function sky(canvas) {
 function start() {
   refreshClaude()
   $('list').replaceChildren(...Array.from({ length: 6 }, () => Object.assign(document.createElement('li'), { className: 'skeleton' })))
-  load().then(fillTopics)
+  load().then(fillTopics).then(() => loadAutoTidy()).then(() => { if (tab === 'tidy') showAutoLeft() })
 }
 
 ;(async () => {
@@ -1036,6 +1036,7 @@ function showTab(name, { focus = false } = {}) {
   if (was === 'ask' && state.results === null) map.setMatches(null)
   if (name === 'ask' && askCited.size && state.results === null) map.setMatches(new Map([...askCited].map((id) => [id, 0.95])))
   if (focus && name === 'ask' && !askInput.disabled) askInput.focus()
+  if (name === 'tidy') showAutoLeft()
 }
 for (const t of TABS) $(`tabbtn-${t}`).addEventListener('click', () => showTab(t, { focus: true }))
 document.querySelector('.tabs').addEventListener('keydown', (e) => {
@@ -1348,11 +1349,19 @@ $('tidy-run').addEventListener('click', async () => {
   const usable = found.filter(validFix)
   $('tidy-intro').hidden = usable.length > 0
   tidyStatus.textContent = usable.length
-    ? `${usable.length} ${usable.length === 1 ? 'suggestion' : 'suggestions'}. Nothing changes until you tap Apply.`
+    ? `${usable.length} ${usable.length === 1 ? 'suggestion' : 'suggestions'}. ${removesText(usable)}Nothing changes until you tap Apply.`
     : 'Your Brain is already tidy. Nothing to change.'
   $('tidy-list').replaceChildren(...usable.map(fixCard))
+  if (autoTidy?.left?.length) api('/tidy/auto/seen', { method: 'POST' }).then(() => { if (autoTidy) autoTidy.left = [] }).catch(() => {})
   sound.play('answer')
 })
+
+/** "Applying all of them removes 3 memories. " for the suggestions that merge or forget. */
+function removesText(list) {
+  const n = list.reduce((sum, s) => sum + (s.kind === 'merge' ? s.ids.length - 1 : s.kind === 'forget' ? s.ids.length : 0), 0)
+  if (!n) return ''
+  return `Applying all of them removes ${n} ${n === 1 ? 'memory' : 'memories'} (merged into another or forgotten). `
+}
 
 function validFix(s) {
   return s && ['merge', 'update', 'forget'].includes(s.kind) && Array.isArray(s.ids) && s.ids.length > 0 &&
@@ -1445,6 +1454,120 @@ async function applyFix(s, li) {
   setTimeout(() => dropFix(li), reducedMotion ? 600 : 1400)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Auto Tidy: once a day the server merges and rewords by itself (see AutoTidy in serve.py)
+
+let autoTidy = null   // status from /api/tidy/auto, or null when the server doesn't offer it
+let autoTidyPoll = 0
+
+async function loadAutoTidy() {
+  const r = await api('/tidy/auto').catch(() => null)
+  autoTidy = r?.ok ? r.data : null
+  renderAutoTidy()
+  return autoTidy
+}
+
+function autoTidyLastText(a) {
+  if (a.running) return 'Tidying now. This can take a minute.'
+  const parts = []
+  if (a.last) {
+    const when = new Date(a.last.when)
+    const day = when.toDateString() === new Date().toDateString() ? 'Today' : when.toLocaleDateString([], { month: 'short', day: 'numeric' })
+    const did = []
+    if (a.last.merged) did.push(`merged ${a.last.merged}`)
+    if (a.last.updated) did.push(`reworded ${a.last.updated}`)
+    let text = `${day} at ${when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}: `
+    text += did.length ? `${did.join(', ')}, removed ${a.last.removed} ${a.last.removed === 1 ? 'memory' : 'memories'}.` : 'nothing needed changing.'
+    if (a.left?.length) text += ` ${a.left.length} left for you in the Tidy tab.`
+    if (a.last.undone) text += ' Undone.'
+    parts.push(text)
+  }
+  if (a.checked && (!a.last || new Date(a.checked) - new Date(a.last.when) > 60000)) {
+    const c = new Date(a.checked)
+    parts.push(`Checked ${c.toDateString() === new Date().toDateString() ? 'today' : c.toLocaleDateString([], { month: 'short', day: 'numeric' })} at ${c.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}: nothing needed changing.`)
+  }
+  if (a.error) parts.push(`Couldn’t run at ${new Date(a.error.when).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}: ${claudeErrorText(a.error.error)} It tries again in an hour.`)
+  return parts.join(' ')
+}
+
+function renderAutoTidy() {
+  $('set-autotidy-sec').hidden = !autoTidy
+  if (!autoTidy) return
+  const sw = $('set-autotidy')
+  sw.setAttribute('aria-checked', String(!!autoTidy.on))
+  sw.disabled = !autoTidy.available
+  const text = autoTidyLastText(autoTidy)
+  $('set-autotidy-last-row').hidden = !text
+  $('set-autotidy-last').textContent = text
+  $('set-autotidy-undo').hidden = !(autoTidy.last?.canUndo && !autoTidy.running)
+  $('set-autotidy-run').disabled = !autoTidy.available || autoTidy.running
+  $('set-autotidy-run').textContent = autoTidy.running ? 'Running…' : 'Run Now'
+}
+
+/** Checks every few seconds while a run is going, then shows what it did. */
+function watchAutoTidy() {
+  clearTimeout(autoTidyPoll)
+  autoTidyPoll = setTimeout(async () => {
+    const a = await loadAutoTidy()
+    if (a?.running) return watchAutoTidy()
+    await load({ quiet: true })
+    fillTopics()
+    refreshClaude()
+    if (a?.last && !a.error) toast(autoTidyLastText(a))
+    else if (a?.error) toast(claudeErrorText(a.error.error), { error: true })
+  }, 3000)
+}
+
+$('set-autotidy').addEventListener('click', async () => {
+  if (!autoTidy?.available) return
+  const on = $('set-autotidy').getAttribute('aria-checked') !== 'true'
+  $('set-autotidy').setAttribute('aria-checked', String(on))
+  const r = await api('/tidy/auto', { method: 'POST', body: { on } }).catch(() => null)
+  if (r?.ok) { autoTidy = r.data; renderAutoTidy() }
+  else { renderAutoTidy(); toast('Couldn’t change Auto Tidy. Check your connection and try again.', { error: true }) }
+})
+
+$('set-autotidy-run').addEventListener('click', async () => {
+  $('set-autotidy-run').disabled = true
+  const r = await api('/tidy/auto/run', { method: 'POST' }).catch(() => null)
+  if (r?.status === 202) { autoTidy = r.data; renderAutoTidy(); watchAutoTidy(); return }
+  renderAutoTidy()
+  toast(claudeErrorText(r?.data?.error ?? 'unreachable'), { error: true })
+})
+
+$('set-autotidy-undo').addEventListener('click', async () => {
+  $('set-autotidy-undo').disabled = true
+  const r = await api('/tidy/auto/undo', { method: 'POST' }).catch(() => null)
+  $('set-autotidy-undo').disabled = false
+  if (!r?.ok) {
+    if (r?.data?.status) { autoTidy = r.data.status; renderAutoTidy() }
+    toast(r?.data?.error === 'busy' ? 'Auto Tidy is running. Try again when it finishes.' : 'Couldn’t undo. Check your connection and try again.', { error: true })
+    return
+  }
+  autoTidy = r.data.status
+  renderAutoTidy()
+  await load({ quiet: true })
+  fillTopics()
+  const { restored, already, skipped, failed } = r.data
+  let text = `Put back ${restored} ${restored === 1 ? 'memory' : 'memories'}.`
+  if (already) text += ` ${already} ${already === 1 ? 'was' : 'were'} already in your Brain.`
+  if (skipped) text += ` ${skipped} you’ve edited since ${skipped === 1 ? 'was' : 'were'} left as you wrote ${skipped === 1 ? 'it' : 'them'}.`
+  if (failed) text += ` ${failed} couldn’t be put back. Try Undo again.`
+  toast(text, { error: failed > 0 })
+})
+
+/** Puts the suggestions Auto Tidy left for you into the Tidy tab (once). */
+function showAutoLeft() {
+  if (tidyBusy || !autoTidy?.left?.length || $('tidy-list').children.length || !state.loaded) return
+  const usable = autoTidy.left.filter(validFix)
+  autoTidy.left = []
+  api('/tidy/auto/seen', { method: 'POST' }).catch(() => {})
+  if (!usable.length) return
+  $('tidy-intro').hidden = true
+  tidyStatus.textContent = `Auto Tidy left ${usable.length === 1 ? 'this' : 'these'} for you to decide. ${removesText(usable)}Nothing changes until you tap Apply.`
+  $('tidy-list').replaceChildren(...usable.map(fixCard))
+}
+
 function failFix(li, text) {
   li.querySelector('.fix__err')?.remove()
   const p = document.createElement('p')
@@ -1501,6 +1624,7 @@ const settings = $('settings')
 $('settings-btn').addEventListener('click', () => {
   $('imp-prompt').value = importPrompt()
   $('set-sound').setAttribute('aria-checked', String(sound.on))
+  loadAutoTidy().then((a) => { if (a?.running) watchAutoTidy() })
   $('set-claude').textContent = claudeInfo?.on
     ? (claudeInfo.demo ? 'Demo stand-in (nothing is sent).' : `Connected · ${claudeInfo.left} ${claudeInfo.left === 1 ? 'request' : 'requests'} left today`)
     : 'Not connected. Add an API key on the server to use Ask and Tidy.'
@@ -1583,12 +1707,14 @@ function parseImport(text) {
   const seen = new Set()
   const have = new Set(state.memories.map((m) => m.content.trim().toLowerCase()))
   return out.filter((x) => { const k = x.memory.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true })
-    .slice(0, 150)
+    .filter((_, i, all) => { importCut = Math.max(0, all.length - IMPORT_MAX); return i < IMPORT_MAX })
     .map((x) => ({ ...x, secret: SECRET.test(x.memory), dupe: have.has(x.memory.toLowerCase()) }))
 }
 
 let importItems = []
 let importing = false
+const IMPORT_MAX = 500
+let importCut = 0     // facts beyond IMPORT_MAX in the pasted reply
 
 $('imp-preview').addEventListener('click', () => {
   const text = $('imp-paste').value
@@ -1631,7 +1757,8 @@ $('imp-preview').addEventListener('click', () => {
 function updateImportCount() {
   const n = importItems.filter((it) => it.box.checked).length
   const usable = importItems.filter((it) => !it.secret).length
-  $('imp-count').textContent = `Found ${importItems.length} ${importItems.length === 1 ? 'memory' : 'memories'}. Choose what to keep.`
+  $('imp-count').textContent = `Found ${importItems.length} ${importItems.length === 1 ? 'memory' : 'memories'}. Choose what to keep.` +
+    (importCut ? ` ${importCut} more didn’t fit: import these, then paste the rest of the reply.` : '')
   $('imp-go').textContent = n ? `Import ${n} ${n === 1 ? 'Memory' : 'Memories'}` : 'Choose at least one'
   $('imp-go').disabled = !n || importing
   $('imp-toggle').textContent = n === usable ? 'Select None' : 'Select All'

@@ -634,7 +634,9 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 
 /* --- Settings and import -------------------------------------------------------------------- */
 
-.sheet--settings { width: min(620px, calc(100vw - 32px)); overflow-y: auto; overscroll-behavior: contain; }
+.sheet--settings { width: min(620px, calc(100vw - 32px)); overflow: hidden; }
+/* The body scrolls, not the sheet: a scrolling sheet's frosted glass slides away with the content in Chrome. */
+.sheet--settings > .sheet__body { max-height: inherit; overflow-y: auto; overscroll-behavior: contain; }
 .settings__head { display: flex; align-items: center; justify-content: space-between; }
 .settings__head .iconbtn svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
 #settings-btn svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; transition: transform var(--dur-3) var(--ease-spring); }

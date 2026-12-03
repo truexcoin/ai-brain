@@ -15,7 +15,7 @@ to add, edit and forget.
 | Part | What it does | Where |
 | --- | --- | --- |
 | **Connector** | An MCP server that Claude, ChatGPT and other AIs use to `remember`, `recall`, `update_memory` and `forget` facts about you, and to manage to-dos. Memories are searched by meaning (embeddings made inside Supabase, no extra key). | `supabase/` |
-| **Dashboard** | A web page that shows every memory on a 3D map placed by meaning, with search, Remember, Edit and Forget. **Ask** answers questions about you from your memories and cites them. **Tidy** suggests merges and fixes. **Import** brings in what another AI already knows. | `serve.py`, `claude.py`, `web/` |
+| **Dashboard** | A web page that shows every memory on a 3D map placed by meaning, with search, Remember, Edit and Forget. **Ask** answers questions about you from your memories and cites them. **Tidy** suggests merges and fixes, and **Auto Tidy** can apply the safe ones once a day (with Undo). **Import** brings in what another AI already knows. | `serve.py`, `claude.py`, `web/` |
 | **Mac app** | A native app with the map, memories, Ask, Tidy, Import (drop your ChatGPT or Claude data export) and a to-do list, plus a menu bar extra and a desktop widget. It can set up a whole Brain for you and run it with no server. | `mac/` |
 
 ## Try it in one minute

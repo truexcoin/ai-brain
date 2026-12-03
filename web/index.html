@@ -221,6 +221,22 @@
         </ol>
       </section>
 
+      <section class="set" id="set-autotidy-sec" aria-labelledby="set-autotidy-title" hidden>
+        <h3 class="set__title" id="set-autotidy-title">Auto Tidy</h3>
+        <div class="set__row">
+          <div><p class="set__label">Tidy every day</p><p class="set__sub">Once a day, Claude merges memories that say the same thing and rewords unclear ones. It removes at most 10 a day and never forgets a memory outright: those suggestions wait for you in the Tidy tab.</p></div>
+          <button class="switch" id="set-autotidy" type="button" role="switch" aria-checked="false" aria-label="Tidy every day"><span></span></button>
+        </div>
+        <div class="set__row" id="set-autotidy-last-row" hidden>
+          <div><p class="set__label">Last run</p><p class="set__sub" id="set-autotidy-last" role="status"></p></div>
+          <button class="btn btn--ghost btn--small" id="set-autotidy-undo" type="button" hidden>Undo</button>
+        </div>
+        <div class="set__row">
+          <div><p class="set__label">Run now</p><p class="set__sub">Tidies right away instead of waiting a day. Uses one Claude request.</p></div>
+          <button class="btn btn--ghost btn--small" id="set-autotidy-run" type="button">Run Now</button>
+        </div>
+      </section>
+
       <section class="set" aria-labelledby="set-more-title">
         <h3 class="set__title" id="set-more-title">More</h3>
         <div class="set__row">
