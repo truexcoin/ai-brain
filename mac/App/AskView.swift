@@ -5,7 +5,6 @@ struct AskPane: View {
     @Environment(BrainModel.self) private var brain
     @Environment(AppModel.self) private var app
     @State private var text = ""
-    @State private var showHistory = false
     @FocusState private var focused: Bool
 
     private let starters = ["What am I working on right now?", "What are my goals?", "What do my AIs know about my hobbies?"]
@@ -16,23 +15,22 @@ struct AskPane: View {
                 LazyVStack(alignment: .leading, spacing: 22) {
                     if brain.chat.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
-                            Image(systemName: "sparkles").font(.system(size: 34)).foregroundStyle(Color(hex: "#a597ff"))
-                            Text("Ask your Brain").font(.largeTitle.bold())
                             Text("Claude answers from your memories and shows which ones it used.")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Site.ink2)
                             VStack(alignment: .leading, spacing: 8) {
                                 ForEach(starters, id: \.self) { s in
                                     Button { send(s) } label: {
                                         Text(s).padding(.horizontal, 14).padding(.vertical, 8)
                                     }
                                     .buttonStyle(.plain)
-                                    .glassEffect(.regular.interactive(), in: .capsule)
+                                    .background(Color.white.opacity(0.07), in: .capsule)
+                                    .overlay(Capsule().strokeBorder(Site.line))
                                 }
                             }
                             .padding(.top, 6)
                             if !brain.chats.isEmpty {
                                 Text("Recent Chats").font(.headline).padding(.top, 18)
-                                ForEach(brain.chats.prefix(5)) { c in
+                                ForEach(brain.chats.prefix(8)) { c in
                                     Button { brain.openChat(c.id) } label: {
                                         HStack {
                                             Image(systemName: "bubble.left").foregroundStyle(.secondary)
@@ -44,33 +42,28 @@ struct AskPane: View {
                                     }
                                     .buttonStyle(.plain)
                                 }
-                                if brain.chats.count > 5 {
-                                    Button("Show All Chats") { showHistory = true }.buttonStyle(.link)
-                                }
                             }
                         }
-                        .padding(.top, 60)
+                        .padding(.top, 4)
                     }
                     ForEach(brain.chat) { turn in
                         TurnView(turn: turn).id(turn.id)
                     }
                 }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 20)
-                .frame(maxWidth: 760, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .onChange(of: brain.chat.last?.answer) {
                 if let id = brain.chat.last?.id { proxy.scrollTo(id, anchor: .bottom) }
             }
         }
-        .background(SpaceBackground().opacity(0.6).ignoresSafeArea())
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 6) {
                 HStack(spacing: 10) {
                     TextField("Ask about yourself…", text: $text, axis: .vertical)
                         .textFieldStyle(.plain)
-                        .font(.title3)
+                        .font(.system(size: 15))
                         .lineLimit(1...4)
                         .focused($focused)
                         .onSubmit { send(text) }
@@ -85,31 +78,15 @@ struct AskPane: View {
                     .help("Ask")
                 }
                 .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 8)
-                .glassEffect(.regular, in: .capsule)
+                .background(Color.white.opacity(0.08), in: .capsule)
+                .overlay(Capsule().strokeBorder(Site.line2))
                 if let left = brain.claudeLeft {
                     Text("\(left) Claude requests left today").font(.caption).foregroundStyle(.tertiary)
                 }
             }
-            .padding(.horizontal, 28)
-            .padding(.bottom, 16)
-            .frame(maxWidth: 760)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
         }
-        .toolbar {
-            ToolbarItem {
-                Button { showHistory.toggle() } label: { Label("History", systemImage: "clock.arrow.circlepath") }
-                    .disabled(brain.chats.isEmpty)
-                    .help("Your past chats")
-                    .popover(isPresented: $showHistory, arrowEdge: .bottom) {
-                        ChatHistoryList { showHistory = false }
-                    }
-            }
-            ToolbarItem {
-                Button { brain.newChat() } label: { Label("New Chat", systemImage: "square.and.pencil") }
-                    .disabled(brain.chat.isEmpty || brain.asking)
-                    .help("Start a new chat")
-            }
-        }
-        .navigationTitle("Ask")
         .onAppear { focused = true }
     }
 

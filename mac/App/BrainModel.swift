@@ -633,6 +633,10 @@ final class MapBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     func zoom(_ f: Double) { call("brainEmbed.zoom(\(f))") }
     func reset() { call("brainEmbed.reset()") }
     func depth() { call("brainEmbed.depth()") }
+    /// Where the app's panels cover the map (an older dashboard without this just ignores it).
+    func insets(left: CGFloat, right: CGFloat, top: CGFloat, bottom: CGFloat) {
+        call("brainEmbed.insets && brainEmbed.insets({left: \(Int(left)), right: \(Int(right)), top: \(Int(top)), bottom: \(Int(bottom))})")
+    }
 
     // The map's own page only; links to other sites open in the browser.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {

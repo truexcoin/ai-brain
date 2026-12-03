@@ -22,10 +22,10 @@ struct BrainApp: App {
                 .environment(model)
                 .environment(brain)
                 .preferredColorScheme(.dark)
-                .frame(minWidth: 880, minHeight: 580)
+                .frame(minWidth: 1000, minHeight: 620)
         }
         .defaultSize(width: 1320, height: 840)
-        .windowToolbarStyle(.unified)
+        .windowStyle(.hiddenTitleBar)
         .handlesExternalEvents(matching: ["*"])
         .commands {
             CommandGroup(after: .appInfo) {
@@ -33,6 +33,9 @@ struct BrainApp: App {
                     .disabled(Updater.repo == nil)
             }
             CommandGroup(after: .newItem) {
+                Button("Import from Another AI or Files…") { model.showImport = true }
+                    .keyboardShortcut("i", modifiers: [.command, .shift])
+                    .disabled(!model.connected)
                 Button("New Task") { model.pane = .todo; model.focusAdd += 1 }
                     .keyboardShortcut("t")
                     .disabled(!model.connected)
@@ -59,12 +62,7 @@ struct BrainApp: App {
 }
 
 enum Pane: String, Hashable, CaseIterable {
-    case memories, ask, tidy, importer, todo
-}
-
-enum SidebarItem: Hashable {
-    case pane(Pane)
-    case topic(String)
+    case memories, ask, tidy, todo
 }
 
 struct RootView: View {
@@ -185,76 +183,26 @@ struct SignInView: View {
     }
 }
 
-// MARK: - Main window
-
-struct MainView: View {
-    @Environment(AppModel.self) private var model
-    @Environment(BrainModel.self) private var brain
-
-    var body: some View {
-        let selection = Binding<SidebarItem?>(
-            get: {
-                if model.pane == .memories, let t = brain.topic { return .topic(t) }
-                return .pane(model.pane)
-            },
-            set: { item in
-                switch item {
-                case .pane(let p)?:
-                    model.pane = p
-                    if p == .memories { brain.topic = nil }
-                case .topic(let t)?:
-                    model.pane = .memories
-                    brain.topic = t
-                case nil: break
-                }
-            })
-        NavigationSplitView {
-            List(selection: selection) {
-                Label("Memories", systemImage: "point.3.connected.trianglepath.dotted")
-                    .badge(brain.memories.count)
-                    .tag(SidebarItem.pane(.memories))
-                Label("Ask", systemImage: "sparkles").tag(SidebarItem.pane(.ask))
-                Label("Tidy", systemImage: "wand.and.sparkles").tag(SidebarItem.pane(.tidy))
-                Label("Import", systemImage: "square.and.arrow.down").tag(SidebarItem.pane(.importer))
-                Label("To-do", systemImage: "checklist")
-                    .badge(model.tasks.count)
-                    .tag(SidebarItem.pane(.todo))
-                if !brain.topics.isEmpty {
-                    SwiftUI.Section("Topics") {
-                        ForEach(brain.topics, id: \.name) { t in
-                            Label {
-                                Text(t.name.capitalized)
-                            } icon: {
-                                Circle().fill(Color(hex: TopicColor.hex(t.name))).frame(width: 9, height: 9)
-                                    .shadow(color: Color(hex: TopicColor.hex(t.name)).opacity(0.8), radius: 3)
-                            }
-                            .badge(t.count)
-                            .tag(SidebarItem.topic(t.name))
-                        }
-                    }
-                }
-            }
-            .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
-        } detail: {
-            switch model.pane {
-            case .memories: MemoriesPane()
-            case .ask: AskPane()
-            case .tidy: TidyView()
-            case .importer: ImportView()
-            case .todo: TodoView()
-            }
-        }
-    }
-}
-
 // MARK: - Settings
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
     @State private var atLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
         Form {
+            if model.connected {
+                SwiftUI.Section("Import") {
+                    Button("Import from Claude, ChatGPT or Your Files…") {
+                        model.showImport = true
+                        openWindow(id: "main")
+                        NSApp.activate()
+                    }
+                    Text("Bring in what your other AIs know about you, or what your notes and documents say. You choose what to keep.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if Brain.isLocal && model.connected {
                 SwiftUI.Section("Your Brain") {
                     LabeledContent("Runs on") { Text("This Mac and your Supabase project").foregroundStyle(.secondary) }

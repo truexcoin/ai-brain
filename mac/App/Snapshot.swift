@@ -200,8 +200,39 @@ enum Snapshot {
         NSApp.terminate(nil)
     }
 
+    /// BRAIN_TEST_LAYOUT=1 with BRAIN_TEST_SERVER=<a demo server>: draws the main window for each section.
+    /// The map itself (a web view) doesn't draw off screen, so this checks the layout around it.
+    static func runLayout(_ model: AppModel, _ brain: BrainModel) async {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        await brain.load()
+        await model.refresh()
+        for (pane, name) in [(Pane.memories, "memories"), (.ask, "ask"), (.tidy, "tidy"), (.todo, "todo")] {
+            model.pane = pane
+            for (w, h) in [(1320.0, 840.0), (1000.0, 620.0)] {
+                window(MainView().environment(model).environment(brain), w, h, dir.appending(path: "main-\(name)-\(Int(w)).png"))
+            }
+        }
+        model.pane = .memories
+        brain.selected = brain.memories.first(where: { !brain.connected(to: $0.id).isEmpty })?.id
+        window(MainView().environment(model).environment(brain), 1320, 840, dir.appending(path: "main-selected.png"))
+        brain.selected = nil
+        brain.topic = "project"
+        window(MainView().environment(model).environment(brain), 1320, 840, dir.appending(path: "main-topic.png"))
+        // The map page: loads, and takes the panels' insets.
+        brain.start(session: { nil })
+        for _ in 0..<40 where !brain.bridge.isReady { try? await Task.sleep(for: .milliseconds(500)) }
+        brain.bridge.insets(left: 276, right: 472, top: 84, bottom: 96)
+        try? await Task.sleep(for: .seconds(1))
+        let r = try? await brain.bridge.webView.evaluateJavaScript("JSON.stringify({insets: typeof window.brainEmbed?.insets, errs: window.__errs || null})")
+        print("LAYOUT map ready \(brain.bridge.isReady) \(String(describing: r))")
+        print("SNAPSHOTS \(dir.path)")
+        exit(0)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
         if localTest { return await runLocal(model, brain) }
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_LAYOUT"] != nil { return await runLayout(model, brain) }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_TIDY"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
             return await runTidyAndHistory(model, brain)
         }
@@ -232,12 +263,9 @@ enum Snapshot {
         window(TodoView().environment(model), 1000, 760, dir.appending(path: "todo.png"))
         window(MenuBarView().environment(model), 320, 420, dir.appending(path: "menubar.png"))
         window(SignInView().environment(model), 900, 620, dir.appending(path: "signin.png"))
-        window(MemoryList().environment(brain), 380, 700, dir.appending(path: "memories-list.png"))
-        brain.topic = "project"
-        window(MemoryList().environment(brain), 380, 400, dir.appending(path: "memories-topic.png"))
-        brain.topic = nil
+        window(MemoryCards().environment(brain), 420, 700, dir.appending(path: "memories-list.png"))
         brain.selected = brain.memories.first(where: { !brain.connected(to: $0.id).isEmpty })?.id
-        window(MemoryInspector().environment(brain), 380, 700, dir.appending(path: "memory-detail.png"))
+        window(MemoryCards().environment(brain), 420, 700, dir.appending(path: "memory-detail.png"))
         brain.selected = nil
         await brain.ask("What am I building?")
         window(AskPane().environment(brain).environment(model), 900, 640, dir.appending(path: "ask.png"))

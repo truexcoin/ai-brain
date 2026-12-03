@@ -19,6 +19,7 @@ final class AppModel {
     var suggestError: String?
     var widget: WidgetData? = Shared.snapshot
     var focusAdd = 0
+    var showImport = false      // the import sheet over the main window (Settings and File > Import open it)
     var pane: Pane = UserDefaults.standard.string(forKey: "pane").flatMap(Pane.init) ?? .memories {
         didSet { UserDefaults.standard.set(pane.rawValue, forKey: "pane") }
     }

@@ -71,13 +71,9 @@ struct TodoView: View {
         }
         .listStyle(.inset)
         .scrollContentBackground(.hidden)
-        .background(SpaceBackground().opacity(0.55).ignoresSafeArea())
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("To-do").font(.largeTitle.bold())
-                    Text(model.loaded ? subtitle : "Loading…").foregroundStyle(.secondary)
-                }
+                Text(model.loaded ? subtitle : "Loading…").foregroundStyle(Site.ink2)
                 QuickAdd()
                 if let e = model.error {
                     Label(e, systemImage: "exclamationmark.triangle.fill")
@@ -85,26 +81,10 @@ struct TodoView: View {
                         .foregroundStyle(Color(hex: "#ffb25c"))
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 8)
+            .padding(.horizontal, 20)
+            .padding(.top, 0)
             .padding(.bottom, 12)
         }
-        .toolbar {
-            ToolbarItem {
-                Button {
-                    Task { await model.suggest() }
-                } label: {
-                    Label("Suggest Tasks", systemImage: "sparkles")
-                }
-                .help("Ask Claude for next steps from your goals and projects")
-                .disabled(model.suggesting)
-            }
-            ToolbarItem {
-                Button { Task { await model.refresh() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                    .help("Refresh the list")
-            }
-        }
-        .navigationTitle("")
         .sheet(item: $editing) { TaskEditor(task: $0) }
     }
 }
@@ -243,7 +223,7 @@ struct TaskRow: View {
                 HStack(spacing: 8) {
                     if let label = BrainDate.label(task.due), !task.done {
                         Label(label, systemImage: "calendar")
-                            .foregroundStyle(BrainDate.isOverdue(task.due) ? Color(hex: "#ff8a7a") : .secondary)
+                            .foregroundStyle(BrainDate.isOverdue(task.due) ? Color(hex: "#ff8a7a") : Site.ink3)
                     }
                     if task.priority > 0, !task.done {
                         Label(["", "Low", "Medium", "High"][task.priority], systemImage: "flag.fill")

@@ -26,8 +26,6 @@ struct TidyView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Image(systemName: "wand.and.sparkles").font(.system(size: 30)).foregroundStyle(Color(hex: "#a597ff"))
-                    Text("Tidy Your Brain").font(.largeTitle.bold())
                     Text(autoApply
                          ? "Claude reads all your memories and suggests merges, clearer wording and better topics. Everything it suggests is applied straight away."
                          : "Claude reads all your memories and suggests merges, clearer wording and better topics. Nothing changes until you click Apply.")
@@ -39,7 +37,7 @@ struct TidyView: View {
                     Label(brain.tidying ? "Reading your memories…" : (brain.tidyRan ? "Check Again" : "Tidy My Brain"),
                           systemImage: "sparkles")
                 }
-                .buttonStyle(.glassProminent).controlSize(.large)
+                .buttonStyle(PrimaryCapsuleStyle())
                 .disabled(brain.tidying || brain.applyingAll || brain.memories.isEmpty)
                 Toggle("Apply all automatically", isOn: $autoApply)
                     .toggleStyle(.switch).controlSize(.small)
@@ -62,7 +60,7 @@ struct TidyView: View {
                         Text(summary).font(.callout).foregroundStyle(.secondary)
                         Spacer()
                         Button(brain.applyingAll ? "Applying…" : "Apply All") { confirmAll = true }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(PrimaryCapsuleStyle())
                             .disabled(brain.applyingAll || applying != nil)
                     }
                     .confirmationDialog("Apply all \(brain.tidyItems.count) suggestions?", isPresented: $confirmAll) {
@@ -77,12 +75,11 @@ struct TidyView: View {
                     Text("\(left) Claude requests left today").font(.caption).foregroundStyle(.tertiary)
                 }
             }
-            .padding(28)
-            .frame(maxWidth: 720, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 20)
+            .padding(.top, 4)
+            .padding(.bottom, 30)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(SpaceBackground().opacity(0.6).ignoresSafeArea())
-        .navigationTitle("Tidy")
     }
 
     private var removedText: String {
@@ -133,6 +130,7 @@ struct TidyView: View {
             }
         }
         .padding(16)
-        .background(.white.opacity(0.05), in: .rect(cornerRadius: 16))
+        .background(.white.opacity(0.06), in: .rect(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Site.line))
     }
 }

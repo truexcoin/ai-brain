@@ -946,6 +946,8 @@ export function createNeural(canvas, { onHover, onSelect, reducedMotion, onEvent
 
   return {
     setData(memories, linkList, colorOf, opts) { setData(memories, linkList, colorOf, opts) },
+    // The panels around the map moved (the Mac app tells the embedded map where its panels are).
+    relayout() { resize(); dirty = true; schedule() },
     setSelected(id) {
       const n = id === null ? null : byId.get(id) ?? null
       const changed = n !== selected

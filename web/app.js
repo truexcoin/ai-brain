@@ -75,11 +75,12 @@ const sound = createSound()
 const EMBED = new URLSearchParams(location.search).has('embed')
 document.documentElement.classList.toggle('embed', EMBED)
 const toApp = (msg) => { try { window.webkit?.messageHandlers?.brain?.postMessage(msg) } catch { /* not in the app */ } }
+let embedInsets = { left: 0, right: 0, top: 0, bottom: 0 }   // set by the Mac app's panels
 const mapOpts = {
   reducedMotion,
   // The part of the window the glass panels leave open (the 3D network centres itself in it).
   insets() {
-    if (EMBED) return { left: 0, right: 0, top: 0, bottom: 0 }
+    if (EMBED) return embedInsets
     if (matchMedia('(max-width: 860px)').matches) return { left: 0, right: 0, top: 0, bottom: 56 }
     const r = document.querySelector('.rail').getBoundingClientRect()
     const p = document.querySelector('.panel').getBoundingClientRect()
@@ -130,6 +131,12 @@ if (EMBED) {
     zoom(f) { if (Number.isFinite(f) && f > 0) map.zoomBy(f) },
     reset() { map.resetView() },
     depth() { $('galaxy-btn').click() },
+    // Where the Mac app's glass panels cover the map, in CSS pixels, so the network centres between them.
+    insets(o) {
+      const n = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(v, 4000)) : 0)
+      embedInsets = { left: n(o?.left), right: n(o?.right), top: n(o?.top), bottom: n(o?.bottom) }
+      map.relayout?.()
+    },
   }
 }
 
