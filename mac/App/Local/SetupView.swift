@@ -274,8 +274,6 @@ struct ServerFields: View {
             SecureField("Password, like abcde-fghjk-mnpqr-stuvw", text: $password)
                 .textFieldStyle(.roundedBorder).controlSize(.large)
                 .onSubmit(submit)
-            Label("The person who runs this server can see what's in your Brain.", systemImage: "eye")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .disabled(disabled)
     }
