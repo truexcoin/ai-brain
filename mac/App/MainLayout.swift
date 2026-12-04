@@ -50,7 +50,7 @@ struct MainView: View {
         @Bindable var model = model
         GeometryReader { geo in
             let panel = min(440, max(360, geo.size.width * 0.34))
-            let open = brain.questionsOpen
+            let open = brain.questionsOpen || brain.mirrorOpen
             ZStack {
                 SiteBackground()
                 MapView(bridge: brain.bridge).ignoresSafeArea()
@@ -60,19 +60,22 @@ struct MainView: View {
                     SidePanel().frame(width: panel)
                 }
                 .padding(Site.edge)
-                // Questions: everything else steps back behind a frosted veil, like a window coming
-                // forward on Vision Pro, and the card floats in the space between the menu and the panel.
+                // Questions and Mirror: everything else steps back behind a frosted veil, like a window
+                // coming forward on Vision Pro, and the card floats in the middle of the window.
                 .scaleEffect(open && !reduceMotion ? 0.975 : 1)
                 .allowsHitTesting(!open)
                 .accessibilityHidden(open)
                 if open {
-                    QuestionsVeil { brain.questionsOpen = false }
+                    QuestionsVeil { brain.questionsOpen = false; brain.mirrorOpen = false }
                         .transition(.opacity)
-                    QuestionsOverlay()
-                        .frame(width: cardWidth(geo.size.width))
-                        .position(x: cardCentre(geo.size.width, panel), y: geo.size.height / 2)
-                        .transition(.depth(reduceMotion))
-                        .zIndex(2)
+                    // The veil hides the menu and the panel, so the card sits in the middle of the window.
+                    Group {
+                        if brain.mirrorOpen { MirrorOverlay() } else { QuestionsOverlay() }
+                    }
+                    .frame(width: cardWidth(geo.size.width))
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                    .transition(.depth(reduceMotion))
+                    .zIndex(2)
                 }
             }
             .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.5, bounce: 0.12), value: open)
@@ -84,13 +87,6 @@ struct MainView: View {
     }
 
     private func cardWidth(_ w: CGFloat) -> CGFloat { min(640, w - Site.edge * 4) }
-
-    /// The middle of the space between the menu and the panel, moved over if the card wouldn't fit there.
-    private func cardCentre(_ w: CGFloat, _ panel: CGFloat) -> CGFloat {
-        let cw = cardWidth(w)
-        let mid = (Site.edge * 2 + Site.menuWidth + w - Site.edge * 2 - panel) / 2
-        return min(max(mid, Site.edge * 2 + cw / 2), w - Site.edge * 2 - cw / 2)
-    }
 
     /// The map centres its network in the space the panels leave open.
     private func tellMap(_ panel: CGFloat) {
@@ -121,6 +117,7 @@ struct SideMenu: View {
                 navRow(.ask, "Ask", "sparkles", count: nil)
                 navRow(.tidy, "Tidy", "wand.and.sparkles", count: nil)
                 navRow(.questions, "Questions", "questionmark.bubble", count: nil)
+                navRow(.mirror, "Mirror", "eye", count: nil)
                 navRow(.todo, "To-do", "checklist", count: model.tasks.isEmpty ? nil : model.tasks.count)
             }
             .padding(.horizontal, 10)
@@ -382,6 +379,7 @@ struct SidePanel: View {
                 case .ask: AskPane()
                 case .tidy: TidyView()
                 case .questions: QuestionsPane()
+                case .mirror: MirrorPane()
                 case .todo: TodoView()
                 }
             }
@@ -401,6 +399,7 @@ struct SidePanel: View {
         case .ask: "Ask"
         case .tidy: "Tidy"
         case .questions: "Questions"
+        case .mirror: "Mirror"
         case .todo: "To-do"
         }
     }

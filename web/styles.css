@@ -588,6 +588,14 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 
 .tidy { overflow-y: auto; overscroll-behavior: contain; padding-bottom: 30px; }
 .tidy__intro[hidden] { display: none; }
+.tidy__buttons { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.tidy__buttons[hidden], .tidy__confirm[hidden], .tidy__report[hidden], #tidy-all[hidden] { display: none; }
+.tidy__confirm { display: grid; gap: 12px; max-width: 34em; padding: 14px 16px; border-radius: 18px; background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line); text-align: left; }
+.tidy__confirm p { margin: 0; color: var(--ink-2); font-size: 13.5px; line-height: 1.5; }
+.tidy__confirm .tidy__buttons { justify-content: flex-end; }
+.tidy__report { display: flex; justify-content: center; padding: 0 var(--pad) 8px; }
+.fix--done { padding-block: 12px; }
+.fix--done .fix__reason { margin-bottom: 6px; color: var(--ink-2); font-size: 13px; }
 .tidy__status { margin: 0; padding: 6px var(--pad); color: var(--ink-2); font-size: 13.5px; text-align: center; }
 .tidy__status:empty { display: none; }
 .tidy__status.is-busy::after { content: ""; display: block; height: 2px; margin: 12px auto 0; width: 60%; border-radius: 2px; background: linear-gradient(90deg, transparent, var(--accent-2), var(--accent), transparent) 0 0 / 50% 100% no-repeat; animation: scan 1.3s ease-in-out infinite alternate; }
@@ -914,6 +922,27 @@ html:not(.is-3d) .ornament { position: fixed; left: calc(var(--edge) * 2 + var(-
 .gate__card { background: rgba(34, 36, 48, 0.5); border-radius: 32px; }
 .gate__card > * { position: relative; z-index: 1; }
 
+/* --- Mirror ------------------------------------------------------------------------------------ */
+
+.quiz__orb.mirror__orb {
+  background: radial-gradient(circle at 50% 50%, #0b0c14 0 16%, #e9f4ff 18% 22%, #8fd8ff 34%, #4b5bd6 62%, #171a52 88%);
+  box-shadow: 0 0 44px rgba(143, 216, 255, 0.45), 0 0 0 10px rgba(143, 216, 255, 0.08);
+}
+.mcard__head { font-size: clamp(24px, 3.4vw, 33px); letter-spacing: -0.015em; }
+.mcard__detail { margin: 12px 0 0; color: var(--ink-2); font-size: 15px; line-height: 1.55; }
+.mcard__change { margin-top: 18px; padding: 12px 16px; border-radius: 18px; background: rgba(143, 216, 255, 0.08); border: 1px solid rgba(143, 216, 255, 0.22); }
+.mcard__label { display: block; color: #9fdcff; font-size: 12.5px; font-weight: 700; }
+.mcard__do { margin: 3px 0 0; font-size: 15px; line-height: 1.45; }
+.mcard__ev { margin-top: 14px; color: var(--ink-3); font-size: 13px; }
+.mcard__ev summary { width: max-content; cursor: pointer; border-radius: 8px; }
+.mcard__ev summary:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; }
+.mcard__notes { display: grid; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+.mcard__note { width: 100%; padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px; background: rgba(255, 255, 255, 0.04); color: var(--ink-2); font: inherit; font-size: 13px; line-height: 1.4; text-align: left; cursor: pointer; }
+.mcard__note:hover { border-color: var(--line-2); color: var(--ink); }
+.mcard__note:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.mcard__state { margin: 0 auto 0 0; align-self: center; color: var(--ink-3); font-size: 13px; font-weight: 600; }
+.mcard__state.is-kept { color: var(--ok); }
+
 /* --- Questions -------------------------------------------------------------------------------- */
 
 .quiz { overflow-y: auto; overscroll-behavior: contain; padding-bottom: 30px; }
@@ -1027,7 +1056,7 @@ button.qsaved__open:hover { background: rgba(255, 255, 255, 0.07); }
   .rail .tabs { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); }
   .rail .tabs__tab { justify-content: center; min-height: 38px; padding: 0 4px; border-radius: 999px; font-size: 13.5px; gap: 6px; }
   .rail .tabs__tab svg { width: 16px; height: 16px; }
-  .rail .tabs__glow { top: 4px; left: 4px; width: calc((100% - 14px) / 4); height: 38px; border-radius: 999px; transform: translateX(calc(var(--tab, 0) * (100% + 2px))); }
+  .rail .tabs__glow { top: 4px; left: 4px; width: calc((100% - 16px) / 5); height: 38px; border-radius: 999px; transform: translateX(calc(var(--tab, 0) * (100% + 2px))); }
   .railbtn, .rail__head { display: none; }
   .chips--rail { flex-direction: row; overflow-x: auto; overflow-y: hidden; padding: 0; gap: 6px; mask-image: linear-gradient(to right, #000 calc(100% - 30px), transparent); }
   .chips--rail .chip { width: auto; flex: none; min-height: 36px; padding: 0 12px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); }
@@ -1043,3 +1072,12 @@ button.qsaved__open:hover { background: rgba(255, 255, 255, 0.07); }
 /* Inside the Mac app: the map alone, edge to edge. */
 .embed .top, .embed .rail, .embed .panel, .embed .ornament, .embed .maphint, .embed .toasts, .embed .skip { display: none !important; }
 .embed .mapwrap { inset: 0 !important; }
+
+@media (max-width: 860px) { .rail .tabs { grid-auto-columns: minmax(0, 1fr); } .rail .tabs__tab { min-width: 0; white-space: nowrap; } }
+@media (max-width: 400px) {
+  .rail .tabs__tab { font-size: 12px; padding: 0 2px; letter-spacing: -0.01em; }
+}
+@media (max-width: 350px) {
+  .rail .tabs__tab { font-size: 11px; padding: 0 1px; letter-spacing: -0.02em; }
+}
+.mcard__change + .qcard__actions, .mcard__ev + .qcard__actions { margin-top: 20px; }

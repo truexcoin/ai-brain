@@ -85,6 +85,8 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4l6 6M4 20l9.5-9.5M17 3l4 4-3 1-2-2zM6 14l-2 6 6-2"/></svg>Tidy</button>
         <button class="tabs__tab" role="tab" id="tabbtn-questions" aria-controls="tab-questions" aria-selected="false" tabindex="-1" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z"/><path d="M10 8.6a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9v.4M12 13.6v.1"/></svg>Questions</button>
+        <button class="tabs__tab" role="tab" id="tabbtn-mirror" aria-controls="tab-mirror" aria-selected="false" tabindex="-1" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg>Mirror</button>
         <span class="tabs__glow" aria-hidden="true"></span>
       </div>
       <button class="railbtn" id="import-btn" type="button">
@@ -140,10 +142,23 @@
         <div class="tidy__intro" id="tidy-intro">
           <span class="tidy__icon" aria-hidden="true"></span>
           <h3 class="ask__title">Tidy with Claude</h3>
-          <p class="ask__text">Claude reads every memory and suggests merges, clearer wording and better topics. Nothing changes until you tap Apply.</p>
-          <button class="btn btn--primary" id="tidy-run" type="button">Find Improvements</button>
+          <p class="ask__text">Claude reads every memory and suggests merges, clearer wording and better topics. Find Improvements lets you apply each one. Tidy Everything fixes your whole Brain in one go.</p>
+          <div class="tidy__buttons">
+            <button class="btn btn--primary" id="tidy-run" type="button">Find Improvements</button>
+            <button class="btn btn--ghost" id="tidy-all" type="button" aria-expanded="false" aria-controls="tidy-all-confirm">Tidy Everything</button>
+          </div>
+          <div class="tidy__confirm" id="tidy-all-confirm" hidden>
+            <p>Claude goes through your whole Brain and fixes everything it finds straight away: it merges duplicates, rewords unclear notes, moves notes to better topics and forgets notes that aren’t about you. It takes up to 5 rounds, each using 1 Claude request. You can undo it afterwards.</p>
+            <div class="tidy__buttons">
+              <button class="btn btn--ghost btn--small" id="tidy-all-cancel" type="button">Cancel</button>
+              <button class="btn btn--primary btn--small" id="tidy-all-go" type="button">Tidy Everything</button>
+            </div>
+          </div>
         </div>
         <p class="tidy__status" id="tidy-status" role="status"></p>
+        <div class="tidy__report" id="tidy-report" hidden>
+          <button class="btn btn--ghost btn--small" id="tidy-all-undo" type="button">Undo Tidy Everything</button>
+        </div>
         <ol class="tidy__list" id="tidy-list"></ol>
       </div>
 
@@ -163,6 +178,23 @@
           <p class="quiz__fine">Skip anything you don’t want to answer. It never asks for passwords or account numbers, and drops them if you type one.</p>
         </div>
         <p class="tidy__status" id="quiz-status" role="status"></p>
+      </div>
+
+      <div class="tabpanel quiz" id="tab-mirror" role="tabpanel" aria-labelledby="tabbtn-mirror" hidden>
+        <div class="quiz__intro">
+          <span class="quiz__orb mirror__orb" aria-hidden="true"></span>
+          <h3 class="ask__title">Mirror</h3>
+          <p class="ask__text">Claude reads everything in your Brain and tells you what it sees in you that you might not see yourself, and what to change. It doesn’t soften anything.</p>
+          <dl class="quiz__stats" id="mirror-stats" hidden>
+            <div><dt>Readings</dt><dd id="mirror-readings">0</dd></div>
+            <div><dt>That’s Me</dt><dd id="mirror-kept">0</dd></div>
+            <div><dt>Not Me</dt><dd id="mirror-rejected">0</dd></div>
+          </dl>
+          <button class="btn btn--primary quiz__go" id="mirror-start" type="button">Read Me</button>
+          <button class="btn btn--ghost" id="mirror-last" type="button" hidden>Open Last Reading</button>
+          <p class="quiz__waiting" id="mirror-waiting" hidden></p>
+          <p class="quiz__fine">Each reading uses 1 Claude request. Tap That’s Me to save an insight to your Brain, or Not Me so it isn’t said again.</p>
+        </div>
       </div>
     </section>
   </main>

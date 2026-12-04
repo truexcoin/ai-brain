@@ -15,11 +15,23 @@ struct TidySuggestion: Identifiable, Hashable {
     }
 }
 
+/// One change Tidy Everything made, with what the notes said before, so it can be undone.
+struct TidyChange: Identifiable {
+    struct Note { var id: Int; var content: String; var category: String }
+    let id = UUID()
+    var kind: String, reason: String
+    var before: [Note]
+    var after: Note?
+    var deleted: [Int] = []
+    var undone = false
+}
+
 struct TidyView: View {
     @Environment(BrainModel.self) private var brain
     @State private var applying: UUID?
     @State private var error: String?
     @State private var confirmAll = false
+    @State private var confirmEverything = false
     @AppStorage("tidyAutoApply") private var autoApply = false
 
     var body: some View {
@@ -28,17 +40,42 @@ struct TidyView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(autoApply
                          ? "Claude reads all your memories and suggests merges, clearer wording and better topics. Everything it suggests is applied straight away."
-                         : "Claude reads all your memories and suggests merges, clearer wording and better topics. Nothing changes until you click Apply.")
+                         : "Claude reads all your memories and suggests merges, clearer wording and better topics. Tidy My Brain lets you apply each one. Tidy Everything fixes your whole Brain in one go.")
                         .foregroundStyle(.secondary)
                 }
-                Button {
-                    Task { await brain.tidy() }
-                } label: {
-                    Label(brain.tidying ? "Reading your memories…" : (brain.tidyRan ? "Check Again" : "Tidy My Brain"),
-                          systemImage: "sparkles")
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await brain.tidy() }
+                    } label: {
+                        Label(brain.tidying ? "Reading your memories…" : (brain.tidyRan ? "Check Again" : "Tidy My Brain"),
+                              systemImage: "sparkles")
+                    }
+                    .buttonStyle(PrimaryCapsuleStyle())
+                    Button {
+                        confirmEverything = true
+                    } label: {
+                        Label(brain.tidyAllBusy ? "Tidying…" : "Tidy Everything", systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(.bordered).controlSize(.large).clipShape(.capsule)
+                    .help("Claude goes through your whole Brain and fixes everything it finds straight away. You can undo it.")
                 }
-                .buttonStyle(PrimaryCapsuleStyle())
-                .disabled(brain.tidying || brain.applyingAll || brain.memories.isEmpty)
+                .disabled(brain.tidying || brain.applyingAll || brain.tidyAllBusy || brain.memories.isEmpty)
+                .confirmationDialog("Tidy your whole Brain?", isPresented: $confirmEverything) {
+                    Button("Tidy Everything") { Task { await brain.tidyEverything() } }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Claude goes through every memory and fixes everything it finds straight away: it merges duplicates, rewords unclear notes, moves notes to better topics and forgets notes that aren't about you. It takes up to \(BrainModel.tidyRounds) rounds, each using 1 Claude request. You can undo it afterwards.")
+                }
+                if let status = brain.tidyAllStatus {
+                    HStack(alignment: .top, spacing: 8) {
+                        if brain.tidyAllBusy { ProgressView().controlSize(.small) }
+                        Text(status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !brain.tidyAllBusy && !brain.tidyAllChanges.isEmpty {
+                        Button("Undo Tidy Everything") { Task { await brain.undoTidyEverything() } }
+                            .buttonStyle(.bordered).clipShape(.capsule)
+                    }
+                }
                 Toggle("Apply all automatically", isOn: $autoApply)
                     .toggleStyle(.switch).controlSize(.small)
                     .help("When Tidy finishes, apply every suggestion without asking, forgets included.")
@@ -71,6 +108,7 @@ struct TidyView: View {
                     }
                 }
                 ForEach(brain.tidyItems) { s in card(s) }
+                if !brain.tidyAllBusy { ForEach(brain.tidyAllChanges.filter { !$0.undone }) { c in doneCard(c) } }
                 if let left = brain.claudeLeft {
                     Text("\(left) Claude requests left today").font(.caption).foregroundStyle(.tertiary)
                 }
@@ -90,6 +128,33 @@ struct TidyView: View {
     private var summary: String {
         let n = brain.tidyItems.count
         return "\(n) \(n == 1 ? "suggestion" : "suggestions"). " + removedText
+    }
+
+    /// A read-only card for a change Tidy Everything made.
+    private func doneCard(_ c: TidyChange) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(c.kind == "merge" ? "Merged \(c.before.count)" : c.kind == "update" ? "Reworded" : "Forgot")
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Color(hex: c.kind == "forget" ? "#ff8a7a" : "#a597ff").opacity(0.2), in: .capsule)
+                if let a = c.after, a.category != c.before.first?.category { TopicLabel(category: a.category) }
+                Spacer()
+            }
+            Text(c.reason).font(.callout).foregroundStyle(.secondary)
+            ForEach(c.before, id: \.id) { b in
+                Text(b.content).font(.callout).strikethrough(true, color: .secondary.opacity(0.5)).foregroundStyle(.secondary)
+            }
+            if let a = c.after {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "arrow.turn.down.right").foregroundStyle(Color(hex: "#4dff8f"))
+                    Text(a.content)
+                }
+            }
+        }
+        .padding(14)
+        .background(.white.opacity(0.04), in: .rect(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Site.line))
     }
 
     private func card(_ s: TidySuggestion) -> some View {

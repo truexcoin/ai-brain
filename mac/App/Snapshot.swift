@@ -360,8 +360,95 @@ enum Snapshot {
         exit(0)
     }
 
+    /// BRAIN_TEST_TIDYALL=1 with BRAIN_TEST_SERVER=<a demo server>: Tidy Everything, then Undo, against the
+    /// demo, checking Undo puts every memory back. Never point it at a real Brain.
+    static func runTidyAll(_ model: AppModel, _ brain: BrainModel) async {
+        func say(_ s: String) { print("TIDYALL \(s)"); fflush(stdout) }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        say("prompt swapped: \(Prompts.tidyAll != Prompts.tidy && Prompts.tidyAll.contains("up to 40"))")
+        await brain.load()
+        let original = brain.memories.map { "\($0.category)|\($0.content)" }.sorted()
+        await brain.tidyEverything()
+        say("report: \(brain.tidyAllStatus ?? "-") changes \(brain.tidyAllChanges.count) kinds \(brain.tidyAllChanges.map(\.kind))")
+        say("count \(original.count) -> \(brain.memories.count)")
+        window(TidyView().environment(brain), 760, 1100, dir.appending(path: "tidyall-report.png"))
+        await brain.undoTidyEverything()
+        say("undo: \(brain.tidyAllStatus ?? "-") left \(brain.tidyAllChanges.count)")
+        let back = brain.memories.map { "\($0.category)|\($0.content)" }.sorted()
+        say("restored exactly: \(back == original)")
+        if back != original { say("missing \(original.filter { !back.contains($0) }) extra \(back.filter { !original.contains($0) })") }
+        window(TidyView().environment(brain), 760, 700, dir.appending(path: "tidyall-undone.png"))
+        say("SNAPSHOTS \(dir.path)")
+        exit(0)
+    }
+
+    /// BRAIN_TEST_MIRROR=1 with BRAIN_TEST_SERVER=<a demo server>: a Mirror reading end to end against the
+    /// demo (That's Me, Not Me, stale), the "this Mac" checks, and the window with the card open, to
+    /// check it sits in the middle. Never point it at a real Brain.
+    static func runMirror(_ model: AppModel, _ brain: BrainModel) async {
+        func say(_ s: String) { print("MIRROR \(s)"); fflush(stdout) }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func shot(_ name: String) { window(MainView().environment(model).environment(brain), 1320, 840, dir.appending(path: "m-\(name).png")) }
+
+        let mems: [[String: Any]] = [["id": 1, "content": "Alex surfs."], ["id": 2, "content": "Alex likes tea."]]
+        let checked = Prompts.checkReading(["insights": [
+            ["headline": "You surf to avoid your homework.", "detail": "d", "change": "c", "memory": "Alex surfs to avoid homework.", "ids": [1, 99]],
+            ["headline": "No evidence for this one at all.", "detail": "d", "change": "c", "memory": "Alex has no evidence.", "ids": [99]],
+            ["headline": "Your PIN is 1234 and you reuse it.", "detail": "d", "change": "c", "memory": "Alex reuses a PIN.", "ids": [2]],
+            ["headline": "You surf to avoid your homework.", "detail": "dupe", "change": "c", "memory": "Alex dupe.", "ids": [1]],
+        ]], memories: mems)
+        say("checkReading kept \(checked.count) ids \(checked.map(\.ids))")
+        say("prompt: \(Prompts.mirror.hasPrefix("You are the user's Mirror")) \(Prompts.mirror.contains("brutally honestly")) ends \(Prompts.mirror.hasSuffix("inside them."))")
+
+        await brain.load()
+        await model.refresh()
+        model.pane = .mirror
+        await brain.loadMirror()
+        say("status: reading \(brain.mReading?.id ?? "none") readings \(brain.mReadings)")
+        brain.mirrorOpen = true
+        await brain.newReading()
+        say("reading: \(brain.mReading?.insights.count ?? 0) insights error \(brain.mError ?? "none") first \(brain.mReading?.insights.first?.headline ?? "-")")
+        shot("insight")
+        let before = brain.memories.count
+        await brain.judge(0, keep: true)
+        say("keep: status \(brain.mReading?.insights[0].status ?? "-") memoryId \(brain.mReading?.insights[0].memoryId ?? -1) memories \(before) -> \(brain.memories.count) index \(brain.mIndex) kept \(brain.mKept)")
+        await brain.judge(1, keep: false)
+        say("reject: status \(brain.mReading?.insights[1].status ?? "-") index \(brain.mIndex) rejected \(brain.mRejected)")
+        let n = brain.mReading?.insights.count ?? 0
+        for i in 2..<n { await brain.judge(i, keep: false) }
+        say("done: \(brain.mDone) error \(brain.mError ?? "none")")
+        shot("done")
+        brain.mirrorOpen = false
+        // Stale: a reading id the server doesn't know.
+        if let r = brain.mReading {
+            var fake = r
+            fake.id = "nope"
+            fake.insights[0].status = ""
+            brain.mReading = fake
+            await brain.judge(0, keep: true)
+            say("stale: \(brain.mError ?? "none") reading now \(brain.mReading?.id == r.id)")
+        }
+        brain.mError = nil
+        shot("pane")
+        // Questions' card, to check it's centred too.
+        model.pane = .questions
+        brain.questionsOpen = true
+        await brain.newRound()
+        shot("questions")
+        say("SNAPSHOTS \(dir.path)")
+        exit(0)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
         if localTest { return await runLocal(model, brain) }
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_MIRROR"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
+            return await runMirror(model, brain)
+        }
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_TIDYALL"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
+            return await runTidyAll(model, brain)
+        }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_QUESTIONS"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
             return await runQuestions(model, brain)
         }

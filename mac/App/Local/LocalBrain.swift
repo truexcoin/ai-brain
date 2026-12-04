@@ -31,6 +31,10 @@ final class LocalBrain: Sendable {
             return try json(try await widget())
         case ("GET", "api/questions"):
             return try json(LocalQuestions.shared.status())
+        case ("GET", "api/mirror"):
+            return try json(LocalMirror.shared.status())
+        case ("POST", "api/mirror/keep"), ("POST", "api/mirror/reject"):
+            return try json(try await judgeInsight(keep: route.hasSuffix("keep"), body))
         case ("POST", "api/tasks/suggest"):
             let memories = try await memoriesList()
             let open = try await fetchJSON("GET", "api/tasks?show=open")["tasks"] as? [[String: Any]] ?? []
@@ -51,6 +55,7 @@ final class LocalBrain: Sendable {
         if path == "api/questions/new" || path == "api/questions/answer" {
             return await questions(new: path.hasSuffix("new"), body: body, onEvent: onEvent)
         }
+        if path == "api/mirror/new" { return await newReading(onEvent: onEvent) }
         let memories: [[String: Any]]
         do { memories = try await memoriesList() } catch { await onEvent(["t": "error", "code": "unreachable"]); return }
         let engine = ClaudeEngine.shared
@@ -66,7 +71,7 @@ final class LocalBrain: Sendable {
                 try await engine.ask(question, history: Array(history), memories: memories, onEvent: onEvent)
             } else {
                 await onEvent(["t": "start", "left": max(0, engine.left - 1)])
-                let found = try await engine.tidy(memories: memories)
+                let found = try await engine.tidy(memories: memories, all: body["all"] as? Bool == true)
                 await onEvent(["t": "result", "suggestions": found])
             }
             await onEvent(["t": "done"])
@@ -141,6 +146,48 @@ final class LocalBrain: Sendable {
         } catch {
             await fail("failed")
         }
+    }
+
+    /// Mirror, the same steps as serve.py's /api/mirror routes.
+    private func newReading(onEvent: @escaping @Sendable ([String: Any]) async -> Void) async {
+        let store = LocalMirror.shared
+        let engine = ClaudeEngine.shared
+        func fail(_ code: String) async { await onEvent(["t": "error", "code": code]) }
+        guard engine.on else { return await fail("claude_off") }
+        guard store.claim() else { return await fail("busy") }
+        defer { store.release() }
+        let memories: [[String: Any]]
+        do { memories = try await memoriesList() } catch { return await fail("unreachable") }
+        do {
+            await onEvent(["t": "start", "left": max(0, engine.left - 1)])
+            let ctx = store.context()
+            let reading = store.start(try await engine.mirror(memories: memories, rejected: ctx.rejected, kept: ctx.kept))
+            var status = store.status()
+            status["busy"] = false
+            await onEvent(["t": "result", "reading": LocalMirror.dict(reading), "status": status])
+            await onEvent(["t": "done"])
+        } catch let f as ClaudeFailure {
+            await fail(f.code)
+        } catch {
+            await fail("failed")
+        }
+    }
+
+    /// That's Me saves the insight as a memory; Not Me records it so later readings skip it. No Claude request.
+    private func judgeInsight(keep: Bool, _ body: Data?) async throws -> [String: Any] {
+        let store = LocalMirror.shared
+        let payload = body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        let id = payload["reading"] as? String ?? "", index = payload["index"] as? Int
+        guard let found = store.insight(id, index), let index else { throw BrainError.server("stale") }
+        if !found.status.isEmpty { return ["status": found.status, "memoryId": found.memoryId] }
+        if !keep {
+            store.mark(id, index, kept: false)
+            return ["status": "rejected", "memoryId": 0]
+        }
+        let d = try await forward("POST", "api/memories", try json(["content": found.memory, "category": "insight"]))
+        let mid = (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["id"] as? Int ?? 0
+        store.mark(id, index, kept: true, memoryId: mid)
+        return ["status": "kept", "memoryId": mid]
     }
 
     static func brainError(_ code: String) -> BrainError {

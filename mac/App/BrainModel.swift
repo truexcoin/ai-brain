@@ -68,6 +68,33 @@ struct QuestionRound: Identifiable, Equatable {
     }
 }
 
+/// A Mirror reading: up to 5 blunt insights about the user, each backed by notes.
+struct MirrorReading: Equatable {
+    struct Insight: Identifiable, Equatable {
+        var id: Int                 // its place in the reading
+        var headline: String, detail: String, change: String, memory: String
+        var ids: [Int]
+        var status: String          // "", "kept" or "rejected"
+        var memoryId: Int
+    }
+    var id: String
+    var when: Date?
+    var insights: [Insight]
+
+    init?(_ raw: Any?) {
+        guard let d = raw as? [String: Any], let id = d["id"] as? String, !id.isEmpty else { return nil }
+        self.id = id
+        when = (d["when"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+        insights = (d["insights"] as? [[String: Any]] ?? []).enumerated().compactMap { n, i in
+            guard let h = i["headline"] as? String else { return nil }
+            return Insight(id: n, headline: h, detail: i["detail"] as? String ?? "", change: i["change"] as? String ?? "",
+                           memory: i["memory"] as? String ?? "", ids: i["ids"] as? [Int] ?? [],
+                           status: i["status"] as? String ?? "", memoryId: i["memoryId"] as? Int ?? 0)
+        }
+        if insights.isEmpty { return nil }
+    }
+}
+
 /// A memory a round of Questions saved or improved.
 struct LearnedFact: Identifiable, Equatable {
     let id = UUID()
@@ -134,6 +161,10 @@ final class BrainModel {
     var tidyError: String?
     var tidyNote: String?           // what Apply All did
     var applyingAll = false
+    // Tidy Everything. What the last run changed stays in memory on this Mac until the app quits, for Undo.
+    var tidyAllBusy = false
+    var tidyAllStatus: String?
+    var tidyAllChanges: [TidyChange] = []
     var claudeLeft: Int?
     // Questions. The answers stay in memory on this Mac until they're sent, and are never saved here.
     var qRound: QuestionRound?
@@ -147,6 +178,17 @@ final class BrainModel {
     var qError: String?
     var qLearnedNow: [LearnedFact]? // what the round just sent saved
     var questionsOpen = false
+    // Mirror
+    var mReading: MirrorReading?
+    var mIndex = 0
+    var mDone = false               // the end card of a reading
+    var mReadings = 0
+    var mKept = 0
+    var mRejected = 0
+    var mLoading = false            // Claude is reading the Brain
+    var mJudging = false            // That's Me or Not Me is on its way
+    var mError: String?
+    var mirrorOpen = false
 
     let bridge = MapBridge()
     private var fromMap = false
@@ -184,6 +226,7 @@ final class BrainModel {
         query = ""; results = nil; topic = nil; claudeLeft = nil; asking = false; searching = false
         qRound = nil; qAnswers = [:]; qIndex = 0; qAnswered = 0; qLearned = 0; qRounds = 0
         qError = nil; qLearnedNow = nil; questionsOpen = false
+        mReading = nil; mIndex = 0; mDone = false; mReadings = 0; mKept = 0; mRejected = 0; mError = nil; mirrorOpen = false
         bridge.stop()
     }
 
@@ -333,6 +376,137 @@ final class BrainModel {
         if skipped > 0 { parts.append("\(skipped) left because an earlier change touched the same memories") }
         if failed > 0 { parts.append("\(failed) didn't go through") }
         tidyNote = parts.joined(separator: ", ") + "."
+    }
+
+    // MARK: Tidy Everything
+
+    static let tidyRounds = 5
+
+    /// Rounds of Tidy over the whole Brain (up to 40 changes each), applied straight away, until Claude
+    /// finds nothing more or 5 rounds have run. Each round is 1 Claude request.
+    func tidyEverything() async {
+        guard !tidyAllBusy, !tidying, !applyingAll else { return }
+        tidyAllBusy = true; tidyAllStatus = nil; tidyError = nil; tidyNote = nil; tidyItems = []
+        defer { tidyAllBusy = false }
+        let from = memories.count
+        var changes: [TidyChange] = [], failed = 0, problem: String?
+        for round in 1...Self.tidyRounds {
+            tidyAllStatus = round == 1
+                ? "Round 1 of up to \(Self.tidyRounds): Claude is reading all \(from) memories. This can take a few minutes."
+                : "Round \(round) of up to \(Self.tidyRounds): \(changes.count) \(changes.count == 1 ? "change" : "changes") so far. Claude is checking for more."
+            var found: [TidySuggestion]?
+            do {
+                try await api.stream("api/tidy", body: ["all": true]) { ev in
+                    switch ev["t"] as? String {
+                    case "start": self.claudeLeft = ev["left"] as? Int
+                    case "result": found = (ev["suggestions"] as? [[String: Any]] ?? []).compactMap(TidySuggestion.init)
+                    case "error": problem = Self.claudeError(ev["code"] as? String)
+                    default: break
+                    }
+                }
+            } catch BrainError.server(let code) {
+                problem = Self.claudeError(code)
+            } catch {
+                problem = error.localizedDescription
+            }
+            guard problem == nil, let found else { if problem == nil { problem = Self.claudeError(nil) }; break }
+            if found.isEmpty { break }
+            tidyAllStatus = "Round \(round): making \(found.count) \(found.count == 1 ? "change" : "changes")…"
+            let r = await applyRound(found, into: &changes)
+            failed += r.failed
+            await load()
+            bridge.reload()
+            if r.done == 0 { break }
+        }
+        tidyAllChanges = changes
+        tidyAllStatus = Self.tidyAllReport(changes, from: from, to: memories.count, error: problem, failed: failed)
+    }
+
+    /// Applies one round. A suggestion touching a memory an earlier one already changed waits for the next round.
+    private func applyRound(_ found: [TidySuggestion], into changes: inout [TidyChange]) async -> (done: Int, failed: Int) {
+        var touched = Set<Int>(), done = 0, failed = 0
+        for s in found {
+            let before = s.ids.compactMap { memory($0) }
+            guard before.count == s.ids.count, touched.isDisjoint(with: s.ids),
+                  s.kind == "forget" || !s.content.isEmpty else { continue }
+            touched.formUnion(s.ids)
+            var change = TidyChange(kind: s.kind, reason: s.reason,
+                                    before: before.map { .init(id: $0.id, content: $0.content, category: $0.category) })
+            if s.kind != "forget" {
+                let after = TidyChange.Note(id: s.ids[0], content: s.content, category: s.category.isEmpty ? before[0].category : s.category)
+                do { _ = try await api.request("PATCH", "api/memories/\(after.id)", body: ["content": after.content, "category": after.category]) }
+                catch { failed += 1; continue }
+                change.after = after
+            }
+            for id in s.kind == "forget" ? s.ids : Array(s.ids.dropFirst()) {
+                do { _ = try await api.request("DELETE", "api/memories/\(id)"); change.deleted.append(id) } catch { failed += 1 }
+            }
+            if change.after != nil || !change.deleted.isEmpty { changes.append(change); done += 1 }
+        }
+        return (done, failed)
+    }
+
+    static func tidyAllReport(_ changes: [TidyChange], from: Int, to: Int, error: String?, failed: Int) -> String {
+        var text: String
+        if changes.isEmpty {
+            text = error ?? "Your Brain is already tidy. Nothing to change."
+        } else {
+            let merged = changes.filter { $0.kind == "merge" }.count
+            let updated = changes.filter { $0.kind == "update" }.count
+            let forgot = changes.filter { $0.kind == "forget" }.reduce(0) { $0 + $1.deleted.count }
+            var parts: [String] = []
+            if merged > 0 { parts.append("merged \(merged) \(merged == 1 ? "set" : "sets") of notes") }
+            if updated > 0 { parts.append("reworded or moved \(updated)") }
+            if forgot > 0 { parts.append("forgot \(forgot)") }
+            text = "\(error == nil ? "Done." : "Stopped early.") Claude \(parts.joined(separator: ", ")). You have \(to) \(to == 1 ? "memory" : "memories") now (\(from) before)."
+            if let error { text += " " + error }
+        }
+        if failed > 0 { text += " \(failed) \(failed == 1 ? "change" : "changes") didn't go through." }
+        return text
+    }
+
+    /// Puts back what the last Tidy Everything changed, newest change first. A note edited since is left
+    /// as it is. Forgotten and merged-away notes are saved again, with new ids.
+    func undoTidyEverything() async {
+        guard !tidyAllBusy, !tidyAllChanges.isEmpty else { return }
+        tidyAllBusy = true
+        defer { tidyAllBusy = false }
+        tidyAllStatus = "Putting your memories back the way they were…"
+        await load()
+        var live = Dictionary(memories.map { ($0.id, ($0.content, $0.category)) }, uniquingKeysWith: { a, _ in a })
+        var remap: [Int: Int] = [:]
+        var restored = 0, skipped = 0, failed = 0
+        func saveAgain(_ n: TidyChange.Note) async {
+            switch await add(n.content, category: n.category) {
+            case .saved(let id): remap[n.id] = id; live[id] = (n.content, n.category); restored += 1
+            case .dupe: restored += 1
+            case .failed: failed += 1
+            }
+        }
+        for i in tidyAllChanges.indices.reversed() where !tidyAllChanges[i].undone {
+            let c = tidyAllChanges[i], failedBefore = failed
+            if let after = c.after {
+                let keep = c.before[0], id = remap[keep.id] ?? keep.id
+                if let cur = live[id] {
+                    if cur != (after.content, after.category) { skipped += 1 }
+                    else {
+                        do {
+                            _ = try await api.request("PATCH", "api/memories/\(id)", body: ["content": keep.content, "category": keep.category])
+                            live[id] = (keep.content, keep.category); restored += 1
+                        } catch { failed += 1 }
+                    }
+                } else { await saveAgain(keep) }
+            }
+            for b in c.before where c.deleted.contains(b.id) { await saveAgain(b) }
+            if failed == failedBefore { tidyAllChanges[i].undone = true }
+        }
+        await load()
+        bridge.reload()
+        if failed == 0 { tidyAllChanges = [] }
+        var text = "Put back \(restored) \(restored == 1 ? "note" : "notes")."
+        if skipped > 0 { text += " \(skipped) you edited since \(skipped == 1 ? "was" : "were") left as you wrote \(skipped == 1 ? "it" : "them")." }
+        if failed > 0 { text += " \(failed) couldn't be put back. Check your connection and click Undo again." }
+        tidyAllStatus = text
     }
 
     enum Saved { case saved(Int), dupe, failed }
@@ -577,6 +751,88 @@ final class BrainModel {
             await load()
             bridge.reload()
         }
+    }
+
+    // MARK: Mirror
+
+    func loadMirror() async {
+        do {
+            let d = try await api.request("GET", "api/mirror")
+            if let s = try JSONSerialization.jsonObject(with: d) as? [String: Any] { applyMirror(s) }
+        } catch {
+            if mReading == nil { mError = Self.failure(error) }
+        }
+    }
+
+    private func applyMirror(_ s: [String: Any]) {
+        mReadings = s["readings"] as? Int ?? mReadings
+        mKept = s["kept"] as? Int ?? mKept
+        mRejected = s["rejected"] as? Int ?? mRejected
+        let r = MirrorReading(s["reading"])
+        if r?.id != mReading?.id { mReading = r; mIndex = r?.insights.firstIndex { $0.status.isEmpty } ?? 0; mDone = false }
+        else if let r { mReading = r }
+    }
+
+    /// Opens the last reading at the first insight not yet answered.
+    func openReading() {
+        guard let r = mReading else { return }
+        mIndex = r.insights.firstIndex { $0.status.isEmpty } ?? 0
+        mDone = false; mError = nil
+        mirrorOpen = true
+    }
+
+    /// Asks Claude for a new reading of the whole Brain. 1 Claude request.
+    func newReading() async {
+        guard !mLoading else { return }
+        mLoading = true; mError = nil; mDone = false
+        defer { mLoading = false }
+        var got = false
+        do {
+            try await api.stream("api/mirror/new", body: [:]) { ev in
+                switch ev["t"] as? String {
+                case "start": self.claudeLeft = ev["left"] as? Int
+                case "result":
+                    if let s = ev["status"] as? [String: Any] { self.applyMirror(s) }
+                    if let r = MirrorReading(ev["reading"]) { got = true; self.mReading = r; self.mIndex = 0 }
+                case "error": self.mError = Self.claudeError(ev["code"] as? String)
+                default: break
+                }
+            }
+        } catch {
+            mError = Self.failure(error)
+        }
+        if !got && mError == nil { mError = "The reading didn't arrive. Check your connection and try again." }
+    }
+
+    /// That's Me saves the insight as a memory; Not Me makes later readings skip it. No Claude request.
+    func judge(_ index: Int, keep: Bool) async {
+        guard let r = mReading, r.insights.indices.contains(index), !mJudging else { return }
+        mJudging = true; mError = nil
+        defer { mJudging = false }
+        struct Answer: Decodable { var status: String; var memoryId: Int? }
+        do {
+            let a = try await api.decode(Answer.self, "POST", keep ? "api/mirror/keep" : "api/mirror/reject",
+                                         body: ["reading": r.id, "index": index])
+            guard mReading?.id == r.id else { return }
+            mReading?.insights[index].status = a.status
+            mReading?.insights[index].memoryId = a.memoryId ?? 0
+            if a.status == "kept" { mKept += 1 } else { mRejected += 1 }
+            advanceMirror(from: index)
+            if a.status == "kept" {
+                await load()
+                bridge.reload()
+            }
+        } catch BrainError.server("stale") {
+            mError = "This reading was replaced on another device. Open the new one."
+            await loadMirror()
+        } catch {
+            mError = Self.failure(error)
+        }
+    }
+
+    func advanceMirror(from index: Int) {
+        guard let r = mReading else { return }
+        if index >= r.insights.count - 1 { mDone = true } else { mIndex = index + 1 }
     }
 
     /// The message for a failed request to Claude, from either kind of Brain.

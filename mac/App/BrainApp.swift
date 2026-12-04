@@ -62,7 +62,7 @@ struct BrainApp: App {
 }
 
 enum Pane: String, Hashable, CaseIterable {
-    case memories, ask, tidy, questions, todo
+    case memories, ask, tidy, questions, mirror, todo
 }
 
 struct RootView: View {

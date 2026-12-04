@@ -560,6 +560,7 @@ ai = None          # claude.Claude, or claude.FakeClaude in demo mode
 app_tokens = None  # AppTokens
 auto_tidy = None  # AutoTidy, or None on the public demo
 questions = None  # Questions, or None on the public demo
+mirror = None     # Mirror, or None on the public demo
 usage: claude.Usage
 
 
@@ -670,6 +671,83 @@ class Questions:
             st["round"] = None
             st["answered"] += answered
             st["learned"] += learned
+            self._save()
+
+
+class Mirror:
+    """The Mirror tab: Claude reads the whole Brain and gives a brutally honest reading of up to 5
+    insights. That's Me saves one as a memory; Not Me records its headline so later readings skip it.
+    The latest reading is kept here so the website and the Mac app share it."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self.busy = False
+        self.state = {"reading": None, "rejected": [], "kept": [], "readings": 0}
+        if path and path.exists():
+            try:
+                saved = json.loads(path.read_text())
+                if isinstance(saved, dict):
+                    self.state.update({k: v for k, v in saved.items() if k in self.state})
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _save(self) -> None:
+        if not self.path:
+            return
+        tmp = self.path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.state, f)
+        tmp.replace(self.path)
+
+    def status(self) -> dict:
+        with self.lock:
+            st = self.state
+            return {"reading": st["reading"], "kept": len(st["kept"]), "rejected": len(st["rejected"]),
+                    "readings": st["readings"], "busy": self.busy}
+
+    def claim(self) -> bool:
+        with self.lock:
+            if self.busy:
+                return False
+            self.busy = True
+            return True
+
+    def release(self) -> None:
+        with self.lock:
+            self.busy = False
+
+    def context(self) -> tuple[list[str], list[str]]:
+        with self.lock:
+            return list(self.state["rejected"]), list(self.state["kept"])
+
+    def start(self, insights: list[dict]) -> dict:
+        with self.lock:
+            st = self.state
+            st["reading"] = {"id": secrets.token_urlsafe(9), "when": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                             "insights": [{**i, "status": "", "memoryId": 0} for i in insights]}
+            st["readings"] += 1
+            self._save()
+            return st["reading"]
+
+    def insight(self, reading_id: str, index: object) -> dict | None:
+        with self.lock:
+            r = self.state["reading"]
+            if not r or r["id"] != reading_id or not isinstance(index, int) or not 0 <= index < len(r["insights"]):
+                return None
+            return dict(r["insights"][index])
+
+    def mark(self, reading_id: str, index: int, status: str, memory_id: int = 0) -> None:
+        with self.lock:
+            st = self.state
+            r = st["reading"]
+            if not r or r["id"] != reading_id:
+                return
+            i = r["insights"][index]
+            i["status"], i["memoryId"] = status, memory_id
+            key = "kept" if status == "kept" else "rejected"
+            st[key] = (st[key] + [i["headline"]])[-60:]
             self._save()
 
 
@@ -1129,6 +1207,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._auto_tidy(parsed.path, body)
         if parsed.path.startswith("/api/questions"):
             return self._questions(parsed.path, body)
+        if parsed.path.startswith("/api/mirror"):
+            return self._mirror(parsed.path, body)
         if demo is not None:
             return self._demo(parsed, body)
         if not parsed.path.startswith(("/api/memories", "/api/search", "/api/tasks")):
@@ -1263,6 +1343,59 @@ class Handler(SimpleHTTPRequestHandler):
             claude.SLOTS.release()
             questions.release()
 
+    def _mirror(self, path: str, body: bytes) -> None:
+        if mirror is None:
+            return self._send_json(404, {"error": "not found"})
+        if path == "/api/mirror" and self.command == "GET":
+            return self._send_json(200, mirror.status())
+        if self.command != "POST" or path not in ("/api/mirror/new", "/api/mirror/keep", "/api/mirror/reject"):
+            return self._send_json(404, {"error": "not found"})
+        try:
+            payload = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            payload = None
+        if not isinstance(payload, dict):
+            return self._send_json(400, {"error": "invalid"})
+
+        if path in ("/api/mirror/keep", "/api/mirror/reject"):   # no Claude request
+            rid, index = str(payload.get("reading", "")), payload.get("index")
+            found = mirror.insight(rid, index)
+            if found is None:
+                return self._send_json(409, {"error": "stale"})
+            if found["status"]:
+                return self._send_json(200, {"status": found["status"], "memoryId": found["memoryId"]})
+            if path == "/api/mirror/reject":
+                mirror.mark(rid, index, "rejected")
+                return self._send_json(200, {"status": "rejected", "memoryId": 0})
+            mid = brain_create(found["memory"], "insight")
+            if mid is None:
+                return self._send_json(502, {"error": "unreachable"})
+            mirror.mark(rid, index, "kept", mid)
+            return self._send_json(200, {"status": "kept", "memoryId": mid})
+
+        if not (ai and ai.on):
+            return self._send_json(503, {"error": "claude_off"})
+        if not mirror.claim():
+            return self._send_json(409, {"error": "busy"})
+        if not claude.SLOTS.acquire(blocking=False):
+            mirror.release()
+            return self._send_json(429, {"error": "busy"})
+        try:
+            memories = self._memories()
+            if memories is None:
+                return self._send_json(502, {"error": "unreachable"})
+            if not usage.take():
+                return self._send_json(429, {"error": "daily_limit"})
+            rejected, kept = mirror.context()
+            def read() -> dict:
+                reading = mirror.start(ai.mirror(memories, rejected, kept))
+                sys.stderr.write(f"mirror: {len(reading['insights'])} insights\n")
+                return {"t": "result", "reading": reading, "status": {**mirror.status(), "busy": False}}
+            return self._stream(self._in_thread(read), left=usage.left())
+        finally:
+            claude.SLOTS.release()
+            mirror.release()
+
     @staticmethod
     def _in_thread(fn):
         """Runs fn in a thread and sends a tick every few seconds, so the tunnel keeps the line open."""
@@ -1322,17 +1455,18 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._send_json(200, {"suggestions": found, "left": usage.left()})
             if path == "/api/ask":
                 return self._stream(ai.ask(question.strip(), turns, memories), left=usage.left())
-            return self._stream(self._tidy_events(memories), left=usage.left())
+            return self._stream(self._tidy_events(memories, payload.get("all") is True), left=usage.left())
         finally:
             claude.SLOTS.release()
 
     @staticmethod
-    def _tidy_events(memories: list[dict]):
-        """Runs Tidy in a thread and sends a tick every few seconds, so the tunnel keeps the line open."""
+    def _tidy_events(memories: list[dict], full: bool = False):
+        """Runs Tidy in a thread and sends a tick every few seconds, so the tunnel keeps the line open.
+        full is one pass of Tidy Everything: up to 40 changes over the whole Brain."""
         box: dict = {}
         def run() -> None:
             try:
-                box["result"] = ai.tidy(memories)
+                box["result"] = ai.tidy(memories, full)
             except claude.ClaudeError as e:
                 box["error"] = e
         th = threading.Thread(target=run, daemon=True)
@@ -1457,7 +1591,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
-    global demo, BASE, sessions, ai, usage, app_tokens, auto_tidy, questions
+    global demo, BASE, sessions, ai, usage, app_tokens, auto_tidy, questions, mirror
     if "--new-key" in sys.argv:
         # A connector key: printed once here, stored in the Brain only as its SHA-256.
         label = " ".join(a for a in sys.argv[1:] if not a.startswith("--"))[:60] or "connector"
@@ -1492,6 +1626,7 @@ def main() -> None:
     # Auto Tidy changes the real Brain, so the public demo (a copy per visitor) doesn't have it.
     auto_tidy = None if (DEMO and PUBLIC_HOST) else AutoTidy(STATE_DIR / "auto-tidy.json" if PUBLIC_HOST else None)
     questions = None if (DEMO and PUBLIC_HOST) else Questions(STATE_DIR / "questions.json" if PUBLIC_HOST else None)
+    mirror = None if (DEMO and PUBLIC_HOST) else Mirror(STATE_DIR / "mirror.json" if PUBLIC_HOST else None)
     if auto_tidy is not None:
         threading.Thread(target=auto_tidy.loop, daemon=True).start()
 

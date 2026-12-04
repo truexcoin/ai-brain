@@ -994,6 +994,7 @@ function start() {
   refreshClaude()
   $('list').replaceChildren(...Array.from({ length: 6 }, () => Object.assign(document.createElement('li'), { className: 'skeleton' })))
   refreshQuestions()
+  refreshMirror()
   load().then(fillTopics).then(() => loadAutoTidy()).then(() => { if (tab === 'tidy') showAutoLeft() })
 }
 
@@ -1026,7 +1027,7 @@ function hslToHex(h, s, l) {
 // ---------------------------------------------------------------------------------------------
 // Tabs: Memories, Ask, Tidy
 
-const TABS = ['memories', 'ask', 'tidy', 'questions']
+const TABS = ['memories', 'ask', 'tidy', 'questions', 'mirror']
 let tab = 'memories'
 
 function showTab(name, { focus = false } = {}) {
@@ -1046,6 +1047,7 @@ function showTab(name, { focus = false } = {}) {
   if (focus && name === 'ask' && !askInput.disabled) askInput.focus()
   if (name === 'tidy') showAutoLeft()
   if (name === 'questions') refreshQuestions()
+  if (name === 'mirror') refreshMirror()
 }
 for (const t of TABS) $(`tabbtn-${t}`).addEventListener('click', () => showTab(t, { focus: true }))
 document.querySelector('.tabs').addEventListener('keydown', (e) => {
@@ -1070,7 +1072,7 @@ async function refreshClaude() {
 
 function renderClaudeState() {
   const on = !!claudeInfo?.on
-  for (const id of ['tab-ask', 'tab-tidy', 'tab-questions']) {
+  for (const id of ['tab-ask', 'tab-tidy', 'tab-questions', 'tab-mirror']) {
     const panel = $(id)
     let note = panel.querySelector('.claude-off')
     if (!on && !note) {
@@ -1081,8 +1083,9 @@ function renderClaudeState() {
     } else if (on && note) note.remove()
   }
   askInput.disabled = askSend.disabled = !on || askBusy
-  $('tidy-run').disabled = !on || tidyBusy
+  $('tidy-run').disabled = $('tidy-all').disabled = $('tidy-all-go').disabled = $('tidy-all-undo').disabled = !on || tidyBusy
   renderQuizPanel()
+  renderMirrorPanel()
   renderMeta()
 }
 
@@ -1107,6 +1110,7 @@ function claudeErrorText(code) {
     case 'unreachable': return 'Couldn’t reach Claude. Check your connection and try again.'
     case 'signed_out': return 'You were signed out. Sign in again to continue.'
     case 'stale': return 'These questions were answered or replaced on another device. Start a new round.'
+    case 'mirror_stale': return 'This reading was replaced on another device. Open the new one from the Mirror tab.'
     default: return 'Something went wrong asking Claude. Try again.'
   }
 }
@@ -1170,9 +1174,14 @@ function resetClaudeViews() {
   $('tidy-list').replaceChildren()
   $('tidy-status').textContent = ''
   $('tidy-intro').hidden = false
+  tidyAll = null
+  $('tidy-report').hidden = true
+  closeTidyAllConfirm({ focus: false })
   if (qstage.open) qstage.close()
   quiz.status = null
   quiz.answers = null
+  mirror.status = null
+  mirror.idx = 0
   claudeInfo = null
   showTab('memories')
 }
@@ -1346,6 +1355,7 @@ $('tidy-run').addEventListener('click', async () => {
   tidyBusy = true
   renderClaudeState()
   $('tidy-run').textContent = 'Reading…'
+  closeTidyAllConfirm({ focus: false })
   $('tidy-list').replaceChildren()
   tidyStatus.classList.add('is-busy')
   tidyStatus.textContent = `Claude is reading all ${state.memories.length} memories. This can take a minute.`
@@ -1853,7 +1863,8 @@ async function refreshQuestions() {
   if (r?.status === 404) {   // the public demo has no Questions
     document.documentElement.classList.add('no-quiz')
     $('tabbtn-questions').hidden = true
-    if (tab === 'questions') showTab('memories')
+    $('tabbtn-mirror').hidden = true
+    if (tab === 'questions' || tab === 'mirror') showTab('memories')
     return
   }
   if (r?.ok && r.data && typeof r.data === 'object') quiz.status = r.data
@@ -1895,7 +1906,7 @@ function renderQuizPanel() {
 $('quiz-start').addEventListener('click', () => (quizRound() ? openStage() : newRound(false)))
 $('quiz-other').addEventListener('click', () => newRound(true))
 $('qstage-close').addEventListener('click', () => qstage.close())
-qstage.addEventListener('close', () => { quiz.view = null; renderQuizPanel() })
+qstage.addEventListener('close', () => { quiz.view = null; renderQuizPanel(); renderMirrorPanel() })
 qstage.addEventListener('click', (e) => { if (e.target === qstage && quiz.view !== 'saving') qstage.close() })
 qstage.addEventListener('cancel', (e) => { if (quiz.view === 'saving') e.preventDefault() })
 
@@ -2088,5 +2099,400 @@ function showSaved(rnd, saved, answered) {
     const row = el('div', 'qcard__actions')
     row.append(btn('Done', 'btn--ghost', () => qstage.close()), btn('Next Round', 'btn--primary', () => newRound(false)))
     return items.length ? [head, ul, row] : [head, row]
+  }, { focus: '.btn--primary' })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tidy Everything: rounds of Tidy over the whole Brain, each applied straight away, then Undo.
+// What it changed is kept in this page only (never saved), so Undo works until the page closes.
+
+const TIDY_ROUNDS = 5
+let tidyAll = null   // { changes } of the last run, for Undo
+
+function closeTidyAllConfirm({ focus = true } = {}) {
+  $('tidy-all-confirm').hidden = true
+  $('tidy-all').hidden = false
+  $('tidy-all').setAttribute('aria-expanded', 'false')
+  if (focus) $('tidy-all').focus()
+}
+
+$('tidy-all').addEventListener('click', () => {
+  if (tidyBusy) return
+  $('tidy-all-confirm').hidden = false
+  $('tidy-all').hidden = true
+  $('tidy-all').setAttribute('aria-expanded', 'true')
+  $('tidy-all-go').focus()
+})
+$('tidy-all-cancel').addEventListener('click', () => closeTidyAllConfirm())
+$('tidy-all-confirm').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); closeTidyAllConfirm() } })
+$('tidy-all-go').addEventListener('click', () => runTidyAll())
+$('tidy-all-undo').addEventListener('click', () => undoTidyAll())
+
+function tidyStart(text) {
+  tidyBusy = true
+  renderClaudeState()
+  tidyStatus.classList.add('is-busy')
+  tidyStatus.textContent = text
+  map.setBusy(true)
+}
+
+function tidyEnd() {
+  map.setBusy(false)
+  tidyBusy = false
+  tidyStatus.classList.remove('is-busy')
+  renderClaudeState()
+}
+
+/** Applies one round's suggestions and records what each changed. A suggestion that touches a memory
+ *  an earlier one in the round already changed is left for the next round, which sees the new text. */
+async function applyTidyRound(found, changes) {
+  const touched = new Set()
+  let done = 0, failed = 0
+  for (const s of found) {
+    if (!validFix(s) || s.ids.some((id) => touched.has(id))) continue
+    for (const id of s.ids) touched.add(id)
+    const before = s.ids.map((id) => { const m = state.byId.get(id); return { id, content: m.content, category: m.category } })
+    const [keep, ...rest] = s.ids
+    const change = { kind: s.kind, reason: s.reason, before, after: null, deleted: [] }
+    if (s.kind !== 'forget') {
+      const after = { content: s.content, category: s.category || before[0].category }
+      const r = await api(`/memories/${keep}`, { method: 'PATCH', body: after }).catch(() => null)
+      if (!r?.ok) { failed++; continue }
+      change.after = after
+    }
+    for (const id of s.kind === 'forget' ? s.ids : rest) {
+      const r = await api(`/memories/${id}`, { method: 'DELETE' }).catch(() => null)
+      if (r && (r.status === 204 || r.status === 404)) change.deleted.push(id)
+      else failed++
+    }
+    if (change.after || change.deleted.length) { changes.push(change); done++ }
+  }
+  return { done, failed }
+}
+
+async function runTidyAll() {
+  if (tidyBusy || !claudeInfo?.on) return
+  closeTidyAllConfirm({ focus: false })
+  $('tidy-list').replaceChildren()
+  $('tidy-report').hidden = true
+  const from = state.memories.length
+  const changes = []
+  let err = null, failed = 0
+  tidyStart(`Round 1 of up to ${TIDY_ROUNDS}: Claude is reading all ${from} memories. This can take a few minutes.`)
+  for (let round = 1; round <= TIDY_ROUNDS; round++) {
+    if (round > 1) tidyStatus.textContent = `Round ${round} of up to ${TIDY_ROUNDS}: ${changes.length} ${changes.length === 1 ? 'change' : 'changes'} so far. Claude is checking for more.`
+    let found = null
+    err = await streamApi('/tidy', { all: true }, (ev) => {
+      if (ev.t === 'result' && Array.isArray(ev.suggestions)) found = ev.suggestions
+    })
+    if (err || !found) { err = err ?? 'failed'; break }
+    if (!found.length) break
+    tidyStatus.textContent = `Round ${round}: making ${found.length} ${found.length === 1 ? 'change' : 'changes'}…`
+    const r = await applyTidyRound(found, changes)
+    failed += r.failed
+    await load({ quiet: true })
+    fillTopics()
+    if (!r.done) break
+  }
+  tidyEnd()
+  if (changes.length) tidyAll = { changes }
+  showTidyAllReport(changes, from, err, failed)
+  sound.play('answer')
+}
+
+function showTidyAllReport(changes, from, err, failed) {
+  const n = (k) => changes.filter((c) => c.kind === k).length
+  const parts = []
+  if (n('merge')) parts.push(`merged ${n('merge')} ${n('merge') === 1 ? 'set' : 'sets'} of notes`)
+  if (n('update')) parts.push(`reworded or moved ${n('update')}`)
+  if (n('forget')) parts.push(`forgot ${changes.filter((c) => c.kind === 'forget').reduce((t, c) => t + c.deleted.length, 0)}`)
+  const to = state.memories.length
+  let text
+  if (!changes.length) text = err ? claudeErrorText(err) : 'Your Brain is already tidy. Nothing to change.'
+  else {
+    text = `${err ? 'Stopped early. ' : 'Done. '}Claude ${parts.join(', ')}. You have ${to} ${to === 1 ? 'memory' : 'memories'} now (${from} before).`
+    if (err) text += ` ${claudeErrorText(err)}`
+  }
+  if (failed) text += ` ${failed} ${failed === 1 ? 'change' : 'changes'} didn’t go through.`
+  tidyStatus.textContent = text
+  $('tidy-report').hidden = !tidyAll
+  $('tidy-list').replaceChildren(...changes.map(doneCard))
+}
+
+/** A read-only card for a change Tidy Everything made. */
+function doneCard(c, i) {
+  const li = document.createElement('li')
+  li.className = 'fix fix--done'
+  li.style.setProperty('--i', String(Math.min(i, 12)))
+  const reason = document.createElement('p')
+  reason.className = 'fix__reason'
+  reason.textContent = c.reason
+  li.append(span(`fix__kind fix__kind--${c.kind}`, KIND[c.kind]), reason)
+  for (const b of c.before) {
+    const old = document.createElement('p')
+    old.className = 'fix__old'
+    old.textContent = b.content
+    li.append(old)
+  }
+  if (c.after) {
+    const neu = document.createElement('p')
+    neu.className = 'fix__new'
+    neu.textContent = c.after.content
+    if (c.after.category !== c.before[0].category) neu.append(span('fix__topic', `Topic: ${c.before[0].category} → ${c.after.category}`))
+    li.append(neu)
+  }
+  return li
+}
+
+/** Puts back what the last Tidy Everything changed, newest change first. A note you edited since is
+ *  left as you wrote it. Forgotten and merged-away notes are saved again (with new ids). */
+async function undoTidyAll() {
+  const run = tidyAll
+  if (!run || tidyBusy) return
+  tidyStart('Putting your memories back the way they were…')
+  await load({ quiet: true })
+  const remap = new Map()   // old id -> id of the note saved again in its place
+  const live = new Map([...state.byId].map(([id, m]) => [id, { content: m.content, category: m.category }]))
+  let restored = 0, skipped = 0, failed = 0
+  for (const c of [...run.changes].reverse()) {
+    if (c.undone) continue   // put back by an earlier Undo that didn't finish
+    const failedBefore = failed
+    if (c.after) {
+      const keep = c.before[0]
+      const id = remap.get(keep.id) ?? keep.id
+      const cur = live.get(id)
+      const back = { content: keep.content, category: keep.category }
+      if (cur && (cur.content !== c.after.content || cur.category !== c.after.category)) skipped++
+      else if (cur) {
+        const r = await api(`/memories/${id}`, { method: 'PATCH', body: back }).catch(() => null)
+        if (r?.ok) { live.set(id, back); restored++ } else failed++
+      } else {
+        const r = await api('/memories', { method: 'POST', body: back }).catch(() => null)
+        if (r?.ok && Number.isInteger(r.data?.id)) { remap.set(keep.id, r.data.id); live.set(r.data.id, back); restored++ }
+        else if (r?.status === 409) restored++
+        else failed++
+      }
+    }
+    for (const b of c.before) {
+      if (!c.deleted.includes(b.id)) continue
+      const back = { content: b.content, category: b.category }
+      const r = await api('/memories', { method: 'POST', body: back }).catch(() => null)
+      if (r?.ok && Number.isInteger(r.data?.id)) { remap.set(b.id, r.data.id); live.set(r.data.id, back); restored++ }
+      else if (r?.status === 409) restored++
+      else failed++
+    }
+    if (failed === failedBefore) c.undone = true
+  }
+  await load({ quiet: true })
+  fillTopics()
+  tidyEnd()
+  if (!failed) { tidyAll = null; $('tidy-report').hidden = true; $('tidy-list').replaceChildren() }
+  let text = `Put back ${restored} ${restored === 1 ? 'note' : 'notes'}.`
+  if (skipped) text += ` ${skipped} you edited since ${skipped === 1 ? 'was' : 'were'} left as you wrote ${skipped === 1 ? 'it' : 'them'}.`
+  if (failed) text += ` ${failed} couldn’t be put back. Check your connection and tap Undo again.`
+  tidyStatus.textContent = text
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mirror: Claude reads the whole Brain and says, bluntly, what it sees in you that you might not.
+// That's Me saves an insight as a memory; Not Me makes later readings skip it. Shares the
+// Questions stage (qstage) and its helpers.
+
+const mirror = { status: null, busy: false, idx: 0, reload: null }
+
+async function refreshMirror() {
+  const r = await api('/mirror').catch(() => null)
+  if (r?.status === 404) {
+    $('tabbtn-mirror').hidden = true
+    if (tab === 'mirror') showTab('memories')
+    return
+  }
+  if (r?.ok && r.data && typeof r.data === 'object') mirror.status = r.data
+  renderMirrorPanel()
+}
+
+function mirrorReading() {
+  const r = mirror.status?.reading
+  return r && typeof r.id === 'string' && Array.isArray(r.insights) && r.insights.length ? r : null
+}
+
+function renderMirrorPanel() {
+  const st = mirror.status, r = mirrorReading(), on = !!claudeInfo?.on
+  $('mirror-stats').hidden = !(st?.readings > 0)
+  if (st) {
+    $('mirror-readings').textContent = String(st.readings ?? 0)
+    $('mirror-kept').textContent = String(st.kept ?? 0)
+    $('mirror-rejected').textContent = String(st.rejected ?? 0)
+  }
+  const open = r ? r.insights.filter((i) => !i.status).length : 0
+  $('mirror-start').textContent = mirror.busy ? 'Reading You…' : r ? 'New Reading' : 'Read Me'
+  $('mirror-start').disabled = !on || mirror.busy
+  $('mirror-last').hidden = !r
+  $('mirror-last').textContent = open ? `Open Last Reading (${open} waiting)` : 'Open Last Reading'
+  const w = $('mirror-waiting')
+  w.hidden = !r
+  if (r) w.textContent = `Last reading ${timeAgo(r.when)}.`
+}
+
+function timeAgo(iso) {
+  const t = Date.parse(iso)
+  if (!Number.isFinite(t)) return 'earlier'
+  const m = Math.round((Date.now() - t) / 60000)
+  if (m < 2) return 'just now'
+  if (m < 60) return `${m} minutes ago`
+  const h = Math.round(m / 60)
+  if (h < 24) return `${h} ${h === 1 ? 'hour' : 'hours'} ago`
+  const d = Math.round(h / 24)
+  return `${d} ${d === 1 ? 'day' : 'days'} ago`
+}
+
+$('mirror-start').addEventListener('click', () => newReading())
+$('mirror-last').addEventListener('click', () => {
+  const r = mirrorReading()
+  if (!r) return
+  if (!qstage.open) { qbody.replaceChildren(); qstage.showModal() }
+  const first = r.insights.findIndex((i) => !i.status)
+  mirror.idx = first >= 0 ? first : 0
+  showInsight()
+})
+
+async function newReading() {
+  if (mirror.busy || !claudeInfo?.on) return
+  mirror.busy = true
+  renderMirrorPanel()
+  if (!qstage.open) { qbody.replaceChildren(); qstage.showModal() }
+  $('qstage-title').textContent = 'Mirror'
+  renderDots(0)
+  showWaiting('Reading you. Claude is going through everything in your Brain…')
+  quiz.view = 'mirror-wait'   // Esc and the backdrop may close it; the reading still arrives
+  let found = null
+  const err = await streamApi('/mirror/new', {}, (ev) => {
+    if (ev.t === 'result' && ev.reading) { found = ev.reading; if (ev.status) mirror.status = ev.status }
+  })
+  mirror.busy = false
+  if (err || !found) {
+    renderMirrorPanel()
+    if (qstage.open) showProblem(err ?? 'failed', () => newReading())
+    return
+  }
+  mirror.status = { ...(mirror.status ?? {}), reading: found }
+  mirror.idx = 0
+  renderMirrorPanel()
+  sound.play('answer')
+  if (qstage.open) showInsight()
+}
+
+function showInsight() {
+  const r = mirrorReading()
+  if (!r) return
+  const n = r.insights.length, i = Math.min(mirror.idx, n - 1), it = r.insights[i]
+  quiz.view = 'mirror'
+  $('qstage-title').textContent = `Mirror · ${i + 1} of ${n}`
+  renderDots(n, i, false)
+  swapCard(() => {
+    const h = el('h2', 'qcard__q mcard__head', it.headline)
+    const detail = el('p', 'mcard__detail', it.detail)
+    const change = el('div', 'mcard__change')
+    change.append(el('span', 'mcard__label', 'What to change'), el('p', 'mcard__do', it.change))
+    const out = [h, detail, change]
+    const notes = (it.ids || []).map((id) => state.byId.get(id)).filter(Boolean)
+    if (notes.length) {
+      const ev = el('details', 'mcard__ev')
+      ev.append(el('summary', '', `Based on ${notes.length} ${notes.length === 1 ? 'note' : 'notes'}`))
+      const ul = el('ul', 'mcard__notes')
+      for (const m of notes) {
+        const li = el('li')
+        const b = el('button', 'mcard__note', m.content)
+        b.type = 'button'
+        b.title = 'Show this memory'
+        b.addEventListener('click', () => { qstage.close(); openMemory(m.id) })
+        li.append(b)
+        ul.append(li)
+      }
+      ev.append(ul)
+      out.push(ev)
+    }
+    const row = el('div', 'qcard__actions')
+    if (i > 0) row.append(btn('Back', 'btn--ghost qcard__back', () => { mirror.idx = i - 1; showInsight() }))
+    if (it.status) {
+      row.append(el('p', `mcard__state${it.status === 'kept' ? ' is-kept' : ''}`, it.status === 'kept' ? 'Saved to your Brain' : 'Marked as not you'))
+      row.append(btn(i === n - 1 ? 'Finish' : 'Next', 'btn--primary', () => nextInsight(i)))
+    } else {
+      row.append(btn('Not Me', 'btn--ghost', () => judge(i, 'reject')), btn('That’s Me', 'btn--primary', () => judge(i, 'keep')))
+    }
+    out.push(row)
+    return out
+  }, { focus: '.qcard__actions .btn--primary' })
+}
+
+function nextInsight(i) {
+  const r = mirrorReading()
+  if (!r) return
+  if (i >= r.insights.length - 1) { showMirrorDone(); return }
+  mirror.idx = i + 1
+  showInsight()
+}
+
+async function judge(i, what) {
+  const r = mirrorReading()
+  if (!r || mirror.busy) return
+  for (const b of qbody.querySelectorAll('.qcard__actions button')) b.disabled = true
+  const res = await api(`/mirror/${what}`, { method: 'POST', body: { reading: r.id, index: i } }).catch(() => null)
+  if (res?.status === 409) {
+    await refreshMirror()
+    if (qstage.open) showProblem('mirror_stale')
+    return
+  }
+  if (!res?.ok || typeof res.data?.status !== 'string') {
+    for (const b of qbody.querySelectorAll('.qcard__actions button')) b.disabled = false
+    toast('Couldn’t save that. Check your connection and try again.', { error: true })
+    return
+  }
+  r.insights[i].status = res.data.status
+  r.insights[i].memoryId = res.data.memoryId ?? 0
+  if (mirror.status) mirror.status[res.data.status === 'kept' ? 'kept' : 'rejected'] = (mirror.status[res.data.status === 'kept' ? 'kept' : 'rejected'] ?? 0) + 1
+  if (res.data.status === 'kept') {
+    mirror.reload = load({ quiet: true }).then(fillTopics).catch(() => {})
+    sound.play('answer')
+  }
+  renderMirrorPanel()
+  nextInsight(i)
+}
+
+function showMirrorDone() {
+  const r = mirrorReading()
+  if (!r) return
+  quiz.view = 'done'
+  const kept = r.insights.filter((i) => i.status === 'kept')
+  const open = r.insights.filter((i) => !i.status).length
+  $('qstage-title').textContent = 'Mirror'
+  renderDots(r.insights.length, r.insights.length, true)
+  swapCard(() => {
+    const head = el('h2', 'qcard__q qcard__q--small', kept.length
+      ? `You owned ${kept.length} of ${r.insights.length}. ${kept.length === 1 ? 'It’s' : 'They’re'} in your Brain now.`
+      : 'You didn’t keep any of this reading.')
+    const out = [head]
+    if (open) out.push(el('p', 'mcard__detail', `${open} ${open === 1 ? 'insight is' : 'insights are'} still waiting. Open Last Reading to come back to ${open === 1 ? 'it' : 'them'}.`))
+    if (kept.length) {
+      const ul = el('ul', 'qsaved')
+      for (const k of kept) {
+        const li = el('li', 'qsaved__item')
+        li.style.setProperty('--c', colorOf('insight'))
+        const row = k.memoryId > 0 ? el('button', 'qsaved__open') : el('div', 'qsaved__open')
+        row.append(el('span', 'qsaved__kind', 'Kept'), el('span', 'qsaved__text', k.memory))
+        if (row.tagName === 'BUTTON') {
+          row.type = 'button'
+          row.title = 'Show this memory'
+          row.addEventListener('click', async () => { qstage.close(); await mirror.reload; openMemory(k.memoryId) })
+        }
+        li.append(row)
+        ul.append(li)
+      }
+      out.push(ul)
+    }
+    const row = el('div', 'qcard__actions')
+    row.append(btn('Done', 'btn--primary', () => qstage.close()))
+    out.push(row)
+    return out
   }, { focus: '.btn--primary' })
 }

@@ -139,12 +139,13 @@ final class ClaudeEngine: @unchecked Sendable {
         if stop == "max_tokens" { await onEvent(["t": "cut"]) }
     }
 
-    func tidy(memories: [[String: Any]]) async throws -> [[String: Any]] {
+    /// `all` is one pass of Tidy Everything: up to 40 changes over the whole Brain.
+    func tidy(memories: [[String: Any]], all: Bool = false) async throws -> [[String: Any]] {
         try begin(); defer { free() }
-        let r = try await run(system: Prompts.tidy, notes: nil, history: [], prompt: Prompts.notes(memories),
-                              schema: Prompts.tidySchema, effort: "medium", maxTokens: 16000, onDelta: nil)
+        let r = try await run(system: all ? Prompts.tidyAll : Prompts.tidy, notes: nil, history: [], prompt: Prompts.notes(memories),
+                              schema: Prompts.tidySchema, effort: "medium", maxTokens: all ? 32000 : 16000, onDelta: nil)
         let raw = (r.json as? [String: Any])?["suggestions"] as? [Any] ?? []
-        return Prompts.checkSuggestions(raw, memories: memories)
+        return Prompts.checkSuggestions(raw, memories: memories, limit: all ? Prompts.tidyAllLimit : 12)
     }
 
     func suggestTasks(memories: [[String: Any]], tasks: [[String: Any]]) async throws -> [[String: Any]] {
@@ -163,6 +164,17 @@ final class ClaudeEngine: @unchecked Sendable {
                               prompt: Prompts.questionsPrompt(asked: asked, recent: recent, skipped: skipped),
                               schema: Prompts.questionsSchema, effort: "medium", maxTokens: 8000, onDelta: nil)
         guard let found = Prompts.checkRound(r.json) else { throw ClaudeFailure(code: "failed") }
+        return found
+    }
+
+    /// Mirror: a brutally honest reading of up to 5 insights about the user.
+    func mirror(memories: [[String: Any]], rejected: [String], kept: [String]) async throws -> [LocalMirror.Insight] {
+        try begin(); defer { free() }
+        let r = try await run(system: Prompts.mirror, notes: Prompts.notes(memories), history: [],
+                              prompt: Prompts.mirrorPrompt(rejected: rejected, kept: kept),
+                              schema: Prompts.mirrorSchema, effort: "high", maxTokens: 16000, onDelta: nil)
+        let found = Prompts.checkReading(r.json, memories: memories)
+        guard !found.isEmpty else { throw ClaudeFailure(code: "failed") }
         return found
     }
 
@@ -485,6 +497,15 @@ enum Prompts {
         ]]],
     ]
 
+    /// Tidy Everything: the same rules over the whole Brain, in passes of up to 40 changes. Same as claude.py.
+    static let tidyAll = tidy.replacingOccurrences(
+        of: "Review all the notes and suggest at most 12 improvements, most valuable first:",
+        with: "The user asked for a full clean-up of their whole Brain. Go through every note, from the first to the last, "
+            + "and suggest every improvement it needs, up to 40, most valuable first: every duplicate, every set of notes that "
+            + "belong together, every unclear or outdated note and every note under the wrong topic. Each note may appear in "
+            + "at most one suggestion. If there are more than 40, the rest are found in the next pass:")
+    static let tidyAllLimit = 40
+
     static let tidySchema: [String: Any] = [
         "type": "object", "additionalProperties": false, "required": ["suggestions"],
         "properties": ["suggestions": ["type": "array", "items": [
@@ -539,11 +560,11 @@ enum Prompts {
     }
 
     /// Keeps only suggestions that make sense against the memories as they are now.
-    static func checkSuggestions(_ raw: [Any], memories: [[String: Any]]) -> [[String: Any]] {
+    static func checkSuggestions(_ raw: [Any], memories: [[String: Any]], limit: Int = 12) -> [[String: Any]] {
         let byId = Dictionary(memories.compactMap { m in (m["id"] as? Int).map { ($0, m) } }, uniquingKeysWith: { a, _ in a })
         let topic = /^[\w _-]{1,40}$/
         var out: [[String: Any]] = []
-        for case let s as [String: Any] in raw.prefix(12) {
+        for case let s as [String: Any] in raw.prefix(limit) {
             let kind = s["kind"] as? String ?? ""
             let ids = ints(s["ids"], known: Set(byId.keys), max: 50)
             let reason = String(squash(s["reason"]).prefix(300))
