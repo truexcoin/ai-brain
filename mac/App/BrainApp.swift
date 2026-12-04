@@ -101,6 +101,11 @@ struct RootView: View {
         .onChange(of: model.connected, initial: true) { _, on in
             if on { brain.start(session: { await model.webSession() }) } else { brain.stop() }
         }
+        .onChange(of: model.generation) {
+            guard model.connected else { return }
+            brain.stop()     // the map and memories came from where the Brain was before the move
+            brain.start(session: { await model.webSession() })
+        }
         #if DEBUG
         .task { if Snapshot.enabled { await Snapshot.run(model, brain) } }
         #endif
@@ -193,6 +198,7 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            let _ = connectors   // a move or Switch Back changes which of the parts below shows
             if model.connected {
                 SwiftUI.Section("Import") {
                     Button("Import from Claude, ChatGPT or Your Files…") {
@@ -215,7 +221,7 @@ struct SettingsView: View {
                 if onServer {
                     SwiftUI.Section("Your Server") { YourServerRows { connectors += 1 } }
                 } else {
-                    SwiftUI.Section("Move to My Server") { MoveToServerRows { connectors += 1 } }
+                    SwiftUI.Section("Move to My Server") { MoveToServerRows(fromWebsite: false) { connectors += 1 } }
                 }
                 SwiftUI.Section("Claude for Ask, Tidy and Suggest Tasks") { ClaudeChoice() }
                 SwiftUI.Section {
@@ -240,6 +246,7 @@ struct SettingsView: View {
                     Button("Disconnect This Mac", role: .destructive) { Task { await model.signOut() } }
                     Text("Removes this Mac's key from your Brain. The widget stops updating until you sign in again.")
                         .font(.caption).foregroundStyle(.secondary)
+                    SwiftUI.Section("Move to My Server") { MoveToServerRows(fromWebsite: true) { connectors += 1 } }
                 }
                 SwiftUI.Section("Claude for importing chat exports") { ClaudeChoice() }
             }

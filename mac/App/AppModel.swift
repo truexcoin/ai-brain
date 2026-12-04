@@ -40,6 +40,15 @@ final class AppModel {
         start()
     }
 
+    /// Bumped when this Mac's Brain moves (to a server, or back), so the main window reloads from the new place.
+    var generation = 0
+
+    /// This Mac's Brain moved: read the to-dos, memories and map from where it is now.
+    func reconnect() {
+        generation += 1
+        start()
+    }
+
     /// The widget can't reach the Brain on its own in "this Mac" mode; it saves ticks and pings the app.
     private var applyingTicks = false
     private static weak var current: AppModel?

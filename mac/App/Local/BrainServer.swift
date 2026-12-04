@@ -2,13 +2,16 @@
 // own Supabase project. Signing in trades a name and password for this Mac's own four connector
 // addresses; after that the app talks to the Brain exactly as it does on Supabase (the routes are the same).
 //
-// Also here: moving a Supabase Brain onto a server. Everything is read from Supabase, sent to the server,
-// and checked there before this Mac switches; Supabase itself is only ever read.
+// Also here: moving a Brain onto a server, from Supabase (this Mac talks to the connector) or from a Brain
+// website (this Mac talks to serve.py with its app token). Everything is read, sent to the server and
+// checked there before this Mac switches; Supabase and the website are only ever read.
 import Foundation
 import Observation
 
 enum BrainServer {
     static let labels = ["claude", "chatgpt", "perplexity", "dashboard"]
+    /// The most memories one Brain on a server holds (server/src/brain.ts, MAX_MEMORIES).
+    static let maxMemories = 5000
 
     /// "mybrain.example.com" or any https address on it → https://mybrain.example.com (no path).
     static func address(_ text: String) -> URL? {
@@ -125,15 +128,35 @@ enum BrainServer {
     }
 }
 
-// MARK: - After a move: the old Supabase addresses, for Switch Back
+// MARK: - After a move: what Switch Back needs
 
 enum MoveRecord {
+    /// Where the Brain was before the move.
+    enum Origin: String { case supabase, website }
+
     static let days = 30
     private static let key = "movedToServerAt"
+    private static let fromKey = "movedToServerFrom"
 
     #if DEBUG
     nonisolated(unsafe) private static var testDate: Date?
+    nonisolated(unsafe) private static var testFrom: Origin?
     #endif
+
+    static var movedFrom: Origin? {
+        get {
+            #if DEBUG
+            if TestStore.on { return testFrom }
+            #endif
+            return UserDefaults.standard.string(forKey: fromKey).flatMap(Origin.init)
+        }
+        set {
+            #if DEBUG
+            if TestStore.on { testFrom = newValue; return }
+            #endif
+            UserDefaults.standard.set(newValue?.rawValue, forKey: fromKey)
+        }
+    }
 
     /// When this Mac moved its Brain from Supabase to a server.
     static var movedAt: Date? {
@@ -155,10 +178,44 @@ enum MoveRecord {
         movedAt.flatMap { Calendar.current.date(byAdding: .day, value: days, to: $0) }
     }
 
-    /// Switch Back to Supabase is offered for 30 days, while this Mac is on a server and has the old addresses.
+    /// Switch Back is offered for 30 days, while this Mac is on a server and still has what it used before.
     static var canSwitchBack: Bool {
         guard let until = switchBackUntil, until > .now, BrainServer.inUse else { return false }
-        return Keychain.get("supabase-connector-dashboard").map { !BrainServer.isServer($0) } ?? false
+        switch movedFrom ?? .supabase {
+        case .supabase: return Keychain.get("supabase-connector-dashboard").map { !BrainServer.isServer($0) } ?? false
+        case .website: return Keychain.get("website-app-token") != nil && Keychain.get("website-address") != nil
+        }
+    }
+
+    /// Keeps this Mac's sign-in to its Brain website (its app token and the website's address), before it switches.
+    static func keepWebsite(token: String, address: String) -> Bool {
+        Keychain.set("website-app-token", token, label: "Brain website: this Mac's key (kept for Switch Back)")
+        Keychain.set("website-address", address, label: "Brain website address (kept for Switch Back)")
+        return Keychain.get("website-app-token") == token && Keychain.get("website-address") == address
+    }
+
+    static func forgetWebsite() {
+        Keychain.set("website-app-token", nil)
+        Keychain.set("website-address", nil)
+    }
+
+    /// Uses what this Mac used before the move again. False if it's gone or the Keychain didn't take it.
+    static func switchBack() -> Bool {
+        movedFrom == .website ? switchBackToWebsite() : switchBackToSupabase()
+    }
+
+    /// Back to website mode: the app token and address the move kept, and no connector addresses.
+    private static func switchBackToWebsite() -> Bool {
+        guard let token = Keychain.get("website-app-token"), let address = Keychain.get("website-address") else { return false }
+        Keychain.token = token
+        guard Keychain.token == token else { return false }
+        if Brain.server.absoluteString != address { _ = Brain.setServer(address) }
+        for l in BrainServer.labels { Keychain.set("connector-\(l)", nil) }
+        Brain.isLocal = false
+        forgetWebsite()
+        movedAt = nil
+        movedFrom = nil
+        return true
     }
 
     /// Keeps the Supabase addresses this Mac uses now, before it switches.
@@ -168,8 +225,8 @@ enum MoveRecord {
         }
     }
 
-    /// Uses the Supabase addresses again. False if they're gone or the Keychain didn't take them.
-    static func switchBack() -> Bool {
+    /// Uses the Supabase addresses again.
+    private static func switchBackToSupabase() -> Bool {
         guard let dashboard = Keychain.get("supabase-connector-dashboard") else { return false }
         var server: [String: String] = [:]
         for l in BrainServer.labels { server[l] = Keychain.get("connector-\(l)") }
@@ -182,11 +239,12 @@ enum MoveRecord {
         }
         for l in BrainServer.labels { Keychain.set("supabase-connector-\(l)", nil) }
         movedAt = nil
+        movedFrom = nil
         return true
     }
 }
 
-// MARK: - Moving a Supabase Brain to a server
+// MARK: - Moving a Brain to a server
 
 @Observable @MainActor
 final class MoveModel {
@@ -205,6 +263,11 @@ final class MoveModel {
     var tasksMayBeMissing = false       // Supabase lists at most 200 tasks
     var claudeCode: String?
     private var session: (server: URL, name: String, s: BrainServer.Session)?
+    /// The Brain comes from a Brain website (this Mac signed in to serve.py), not straight from Supabase.
+    let fromWebsite: Bool
+    var origin: String { fromWebsite ? "your Brain website" : "Supabase" }
+
+    init() { fromWebsite = !Brain.isLocal }
 
     static let memoryKeys = ["id", "content", "category", "source", "created_at", "updated_at"]
     static let taskKeys = ["id", "title", "notes", "due", "priority", "done", "done_at", "source", "created_at", "updated_at"]
@@ -216,7 +279,7 @@ final class MoveModel {
     }
 
     private func failed(_ what: String) -> SetupError {
-        SetupError(what + " Nothing changed on this Mac: you're still using your Brain on Supabase.")
+        SetupError(what + " Nothing changed on this Mac: you're still using " + (fromWebsite ? "your Brain website." : "your Brain on Supabase."))
     }
 
     func run() async {
@@ -227,29 +290,51 @@ final class MoveModel {
             error = "Type the server's address, like mybrain.example.com."
             return
         }
-        guard let supabase = Keychain.get("connector-dashboard"), !BrainServer.isServer(supabase) else {
-            stage = .form
-            error = "This Mac's Brain is already on a server."
-            return
+        // What this Mac uses now: the Supabase connector, or its sign-in to a Brain website.
+        var supabase = "", websiteToken = ""
+        if fromWebsite {
+            guard !Brain.isLocal, Brain.hasServer, let t = Keychain.token, !t.isEmpty else {
+                stage = .form
+                error = "This Mac isn't signed in to your Brain website. Sign in again, then try once more."
+                return
+            }
+            websiteToken = t
+        } else {
+            guard let s = Keychain.get("connector-dashboard"), !BrainServer.isServer(s) else {
+                stage = .form
+                error = "This Mac's Brain is already on a server."
+                return
+            }
+            supabase = s
         }
         stage = .moving; steps = [:]; sent = 0; total = 0
         do {
 
-            // 1. Everything from Supabase (read only)
+            // 1. Everything, read only: from Supabase through the connector, or through the website the
+            //    same way the app always reads it (its app token)
             steps[.read] = false
             let memories: [[String: Any]], tasks: [[String: Any]]
+            func get(_ path: String) async throws -> Data {
+                fromWebsite ? try await BrainAPI(token: websiteToken).request("GET", path)
+                            : try await LocalBrain.shared.handle("GET", path, nil)
+            }
             do {
-                let m = try JSONSerialization.jsonObject(with: try await LocalBrain.shared.handle("GET", "api/memories", nil)) as? [String: Any]
-                let t = try JSONSerialization.jsonObject(with: try await LocalBrain.shared.handle("GET", "api/tasks?show=all", nil)) as? [String: Any]
+                let m = try JSONSerialization.jsonObject(with: try await get("api/memories")) as? [String: Any]
+                let t = try JSONSerialization.jsonObject(with: try await get("api/tasks?show=all")) as? [String: Any]
                 guard let mr = m?["memories"] as? [[String: Any]], let tr = t?["tasks"] as? [[String: Any]] else { throw BrainError.server("shape") }
                 memories = mr.map { row in Dictionary(uniqueKeysWithValues: Self.memoryKeys.map { ($0, row[$0] ?? NSNull()) }) }
                 tasks = tr.map { row in Dictionary(uniqueKeysWithValues: Self.taskKeys.map { ($0, row[$0] ?? NSNull()) }) }
+            } catch BrainError.signedOut where fromWebsite {
+                throw failed("Your Brain website signed this Mac out. Sign in to it again, then try once more.")
             } catch {
-                throw failed("Couldn't read your Brain from Supabase. Check your internet connection and try again.")
+                throw failed("Couldn't read your Brain from \(origin). Check your internet connection and try again.")
             }
             let memoryIds = Set(memories.compactMap { $0["id"] as? Int }), taskIds = Set(tasks.compactMap { $0["id"] as? Int })
             guard memoryIds.count == memories.count, taskIds.count == tasks.count else {
-                throw failed("Some of your Brain came back from Supabase without an id, so it can't be moved safely.")
+                throw failed("Some of your Brain came back from \(origin) without an id, so it can't be moved safely.")
+            }
+            guard memories.count <= BrainServer.maxMemories else {
+                throw failed("Your Brain has \(memories.count) memories, and a Brain on a server holds up to \(BrainServer.maxMemories.formatted()). Delete some, then try again.")
             }
             tasksMayBeMissing = tasks.count >= 200
             steps[.read] = true
@@ -277,8 +362,13 @@ final class MoveModel {
             let before: BrainServer.Account
             do { before = try await BrainServer.account(dashboard) } catch { throw failed(error.localizedDescription) }
             if before.counts.memories + before.counts.tasks > 0 {
-                have = try await serverIds(base)
-                guard have.memories.isSubset(of: memoryIds), have.tasks.isSubset(of: taskIds),
+                // Only an earlier try of this same move counts: same ids holding the same text.
+                let there = try await serverRows(base)
+                let mine = (memories: Dictionary(memories.map { ($0["id"] as? Int ?? 0, $0["content"] as? String ?? "") }, uniquingKeysWith: { a, _ in a }),
+                            tasks: Dictionary(tasks.map { ($0["id"] as? Int ?? 0, $0["title"] as? String ?? "") }, uniquingKeysWith: { a, _ in a }))
+                have = (Set(there.memories.keys), Set(there.tasks.keys))
+                guard there.memories.allSatisfy({ mine.memories[$0.key]?.trimmingCharacters(in: .whitespacesAndNewlines) == $0.value }),
+                      there.tasks.allSatisfy({ mine.tasks[$0.key]?.trimmingCharacters(in: .whitespacesAndNewlines) == $0.value }),
                       have.memories.count == before.counts.memories, have.tasks.count == before.counts.tasks else {
                     throw failed("Your Brain on the server already has notes that aren't from this one. Ask the person who runs the server for a fresh account.")
                 }
@@ -309,23 +399,43 @@ final class MoveModel {
             steps[.check] = false
             let after: BrainServer.Account
             do { after = try await BrainServer.account(dashboard) } catch { throw failed(error.localizedDescription) }
-            let ids = try await serverIds(base)
+            let there = try await serverRows(base)
+            let ids = (memories: Set(there.memories.keys), tasks: Set(there.tasks.keys))
             guard after.counts.memories == memories.count, after.counts.tasks == tasks.count,
                   ids.memories == memoryIds, ids.tasks == taskIds else {
                 throw failed("The server has \(after.counts.memories) memories and \(after.counts.tasks) to-dos, but your Brain has \(memories.count) and \(tasks.count). Try again, or ask the person who runs the server.")
             }
             steps[.check] = true
 
-            // 5. Switch: keep the Supabase addresses for Switch Back, then use the server's
+            // 5. Switch: keep what this Mac uses now for Switch Back, then use the server's addresses
             steps[.switchOver] = false
-            MoveRecord.keepSupabase()
-            guard Keychain.get("supabase-connector-dashboard") == supabase else {
-                throw failed("Couldn't keep your Supabase addresses in the Keychain. Quit Brain, open it again, and try once more.")
-            }
-            BrainServer.save(s.connectors)
-            guard Keychain.get("connector-dashboard") == dashboard else {
-                _ = MoveRecord.switchBack()
-                throw failed("Couldn't save the server's addresses in the Keychain. Quit Brain, open it again, and try once more.")
+            if fromWebsite {
+                guard MoveRecord.keepWebsite(token: websiteToken, address: Brain.server.absoluteString) else {
+                    MoveRecord.forgetWebsite()
+                    throw failed("Couldn't keep this Mac's website sign-in in the Keychain. Quit Brain, open it again, and try once more.")
+                }
+                BrainServer.save(s.connectors)
+                guard Keychain.get("connector-dashboard") == dashboard else {
+                    for l in BrainServer.labels { Keychain.set("connector-\(l)", nil) }
+                    MoveRecord.forgetWebsite()
+                    throw failed("Couldn't save the server's addresses in the Keychain. Quit Brain, open it again, and try once more.")
+                }
+                // The same state "Use a Brain Server" setup ends in: this Mac talks to the Brain itself.
+                Keychain.token = nil
+                Brain.isLocal = true
+                MoveRecord.movedFrom = .website
+            } else {
+                MoveRecord.keepSupabase()
+                guard Keychain.get("supabase-connector-dashboard") == supabase else {
+                    throw failed("Couldn't keep your Supabase addresses in the Keychain. Quit Brain, open it again, and try once more.")
+                }
+                BrainServer.save(s.connectors)
+                guard Keychain.get("connector-dashboard") == dashboard else {
+                    MoveRecord.movedFrom = .supabase
+                    _ = MoveRecord.switchBack()
+                    throw failed("Couldn't save the server's addresses in the Keychain. Quit Brain, open it again, and try once more.")
+                }
+                MoveRecord.movedFrom = .supabase
             }
             MoveRecord.movedAt = .now
             session = nil
@@ -340,8 +450,8 @@ final class MoveModel {
         }
     }
 
-    /// Every memory and to-do id the server's Brain has.
-    private func serverIds(_ base: URL) async throws -> (memories: Set<Int>, tasks: Set<Int>) {
+    /// Every memory (id → text) and to-do (id → title) the server's Brain has.
+    private func serverRows(_ base: URL) async throws -> (memories: [Int: String], tasks: [Int: String]) {
         do {
             let (ms, md) = try await LocalBrain.send("GET", "api/memories", nil, to: base)
             let (ts, td) = try await LocalBrain.send("GET", "api/tasks?show=all", nil, to: base)
@@ -350,7 +460,10 @@ final class MoveModel {
                   let t = (try JSONSerialization.jsonObject(with: td) as? [String: Any])?["tasks"] as? [[String: Any]] else {
                 throw BrainError.server("shape")
             }
-            return (Set(m.compactMap { $0["id"] as? Int }), Set(t.compactMap { $0["id"] as? Int }))
+            func map(_ rows: [[String: Any]], _ key: String) -> [Int: String] {
+                Dictionary(rows.compactMap { r in (r["id"] as? Int).map { ($0, r[key] as? String ?? "") } }, uniquingKeysWith: { a, _ in a })
+            }
+            return (map(m, "content"), map(t, "title"))
         } catch {
             throw failed("Couldn't check what's on the server. Try again in a minute.")
         }

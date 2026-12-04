@@ -54,18 +54,23 @@ enum Brain {
 
     /// "Set up a new Brain" mode: the app is its own server and talks to the Brain on Supabase directly.
     /// Otherwise it connects to a Brain dashboard website (BRAIN_SERVER).
+    #if DEBUG
+    /// Test runs with an in-memory Keychain keep the mode in memory too (starting in "this Mac" mode).
+    nonisolated(unsafe) private static var testLocal = true
+    #endif
+
     static var isLocal: Bool {
         get {
             #if DEBUG
             if ProcessInfo.processInfo.environment["BRAIN_TEST_CONNECTOR"] != nil { return true }
-            if ProcessInfo.processInfo.environment["BRAIN_TEST_KEYCHAIN"] != nil { return true }
+            if ProcessInfo.processInfo.environment["BRAIN_TEST_KEYCHAIN"] != nil { return testLocal }
             #endif
             return UserDefaults(suiteName: group)?.string(forKey: "mode") == "local"
         }
         set {
             #if DEBUG
             if ProcessInfo.processInfo.environment["BRAIN_TEST_CONNECTOR"] != nil { return }
-            if ProcessInfo.processInfo.environment["BRAIN_TEST_KEYCHAIN"] != nil { return }
+            if ProcessInfo.processInfo.environment["BRAIN_TEST_KEYCHAIN"] != nil { testLocal = newValue; return }
             #endif
             UserDefaults(suiteName: group)?.set(newValue ? "local" : "remote", forKey: "mode")
         }

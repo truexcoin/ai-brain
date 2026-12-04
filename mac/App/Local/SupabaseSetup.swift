@@ -275,7 +275,10 @@ final class SetupModel {
         Keychain.set("connector-dashboard", url, label: "Brain connector (dashboard)")
         if (try? await LocalBrain.shared.handle("GET", "api/memories", nil)) == nil {
             Keychain.set("connector-dashboard", old, label: "Brain connector (dashboard)")
-            error = "That address didn't answer. Check you copied all of it."
+            // A Brain Server only lets this app in with its own (dashboard) key, which only sign-in hands out.
+            error = BrainServer.isServer(url)
+                ? "That address is for one AI only, so this app can't use it. Go Back, choose Use a Brain Server, and sign in with your name and password."
+                : "That address didn't answer. Check you copied all of it."
             return
         }
         existingAddress = ""

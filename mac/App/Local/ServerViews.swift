@@ -1,5 +1,5 @@
-// Settings for a Brain on a Brain Server (Your Server), and for a Brain on Supabase that can move to one
-// (Move to My Server, then Switch Back to Supabase for 30 days).
+// Settings for a Brain on a Brain Server (Your Server), and for a Brain on Supabase or behind a Brain website
+// that can move to one (Move to My Server, then Switch Back for 30 days).
 import SwiftUI
 
 // MARK: - Settings > Your Server
@@ -18,6 +18,7 @@ struct YourServerRows: View {
     @State private var switchNote: String?
     private let connector = Keychain.get("connector-dashboard") ?? ""
     private let canSwitchBack = MoveRecord.canSwitchBack
+    private let backToWebsite = MoveRecord.movedFrom == .website
 
     var body: some View {
         LabeledContent("Server") { Text(BrainServer.origin(of: connector)?.host() ?? "").foregroundStyle(.secondary) }
@@ -45,26 +46,31 @@ struct YourServerRows: View {
         }
         if canSwitchBack, let until = MoveRecord.switchBackUntil {
             VStack(alignment: .leading, spacing: 4) {
-                Button("Switch Back to Supabase") { confirmSwitchBack = true }
-                Text(switchNote ?? "Until \(until.formatted(date: .long, time: .omitted)). Uses your Brain on Supabase again, as it was when you moved.")
+                Button(backToWebsite ? "Switch Back to My Brain Website" : "Switch Back to Supabase") { confirmSwitchBack = true }
+                Text(switchNote ?? "Until \(until.formatted(date: .long, time: .omitted)). Uses your \(backToWebsite ? "Brain website" : "Brain on Supabase") again, as it was when you moved.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            .confirmationDialog("Switch back to Supabase?", isPresented: $confirmSwitchBack) {
+            .confirmationDialog(backToWebsite ? "Switch back to your Brain website?" : "Switch back to Supabase?", isPresented: $confirmSwitchBack) {
                 Button("Switch Back") { switchBack() }
             } message: {
-                Text("Anything saved since you moved stays on the server and won't be on Supabase. Claude Code switches back too; in Claude, ChatGPT and Perplexity, put your old addresses back yourself.")
+                Text(backToWebsite
+                     ? "This Mac uses your Brain website again. Anything saved since you moved stays on the server and won't be on the website. Claude, ChatGPT, Perplexity and Claude Code keep the server's addresses until you put your old ones back."
+                     : "Anything saved since you moved stays on the server and won't be on Supabase. Claude Code switches back too; in Claude, ChatGPT and Perplexity, put your old addresses back yourself.")
             }
         }
     }
 
     private func switchBack() {
+        let website = backToWebsite
         guard MoveRecord.switchBack() else {
-            switchNote = "Couldn't switch back: your Supabase addresses aren't in the Keychain any more."
+            switchNote = website ? "Couldn't switch back: this Mac's website sign-in isn't in the Keychain any more. Sign out, then sign in to your website again."
+                                 : "Couldn't switch back: your Supabase addresses aren't in the Keychain any more."
             return
         }
         Task {
-            _ = await SetupModel.connectClaudeCode()
-            await model.refresh()
+            // Claude Code goes back to Supabase's address; a website's own address isn't on this Mac.
+            if !website { _ = await SetupModel.connectClaudeCode() }
+            model.reconnect()
             changed()
         }
     }
@@ -73,12 +79,15 @@ struct YourServerRows: View {
 // MARK: - Settings > Move to My Server
 
 struct MoveToServerRows: View {
+    var fromWebsite: Bool
     var changed: () -> Void
     @State private var moving = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("If someone runs a Brain server for you, your memories and to-dos can move there from Supabase. Supabase keeps its copy, and you can switch back for \(MoveRecord.days) days.")
+            Text(fromWebsite
+                 ? "If someone runs a Brain server for you, your memories and to-dos can move there from your Brain website. The website's Brain isn't changed, and you can switch back for \(MoveRecord.days) days."
+                 : "If someone runs a Brain server for you, your memories and to-dos can move there from Supabase. Supabase keeps its copy, and you can switch back for \(MoveRecord.days) days.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button("Move to My Server…") { moving = true }
         }
@@ -111,7 +120,7 @@ struct MoveToServerSheet: View {
     private var form: some View {
         VStack(alignment: .leading, spacing: 18) {
             StepHeader(title: "Move to My Server",
-                       detail: "Brain copies your memories and to-dos to the server, checks they all arrived, then switches this Mac to it. Your Brain on Supabase isn't changed.")
+                       detail: "Brain copies your memories and to-dos to the server, checks they all arrived, then switches this Mac to it. \(move.fromWebsite ? "Your Brain website" : "Your Brain on Supabase") isn't changed.")
             ServerFields(address: $move.address, name: $move.name, password: $move.password) {
                 if move.ready { Task { await move.run() } }
             }
@@ -127,11 +136,11 @@ struct MoveToServerSheet: View {
         }
     }
 
-    private let names: [(MoveModel.Step, String)] = [
-        (.read, "Reading your Brain from Supabase"), (.signIn, "Signing in to the server"),
+    private var names: [(MoveModel.Step, String)] { [
+        (.read, "Reading your Brain from \(move.origin)"), (.signIn, "Signing in to the server"),
         (.send, "Sending your memories and to-dos"), (.check, "Checking everything arrived"),
         (.switchOver, "Switching this Mac to the server"),
-    ]
+    ] }
 
     private var progress: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -177,7 +186,11 @@ struct MoveToServerSheet: View {
     private var finished: some View {
         VStack(alignment: .leading, spacing: 18) {
             StepHeader(title: "Your Brain Is on the Server",
-                       detail: "\(move.moved.memories) memories and \(move.moved.tasks) to-dos moved, and this Mac uses the server now. Your Brain on Supabase is still there, unchanged.")
+                       detail: "\(move.moved.memories) memories and \(move.moved.tasks) to-dos moved, and this Mac uses the server now.\(move.fromWebsite ? "" : " Your Brain on Supabase is still there, unchanged.")")
+            if move.fromWebsite {
+                Label("Your Brain website still shows your old Brain until whoever runs it points it at your server.", systemImage: "globe")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if move.tasksMayBeMissing {
                 Label("You have 200 or more to-dos, and Supabase sends at most 200, so some older finished ones may not have moved.",
                       systemImage: "exclamationmark.triangle.fill")
@@ -196,7 +209,7 @@ struct MoveToServerSheet: View {
                 Button("Done") { dismiss() }.buttonStyle(.glassProminent).controlSize(.large).keyboardShortcut(.defaultAction)
             }
         }
-        .task { await model.refresh() }
+        .task { model.reconnect() }
     }
 }
 

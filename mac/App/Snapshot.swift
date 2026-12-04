@@ -560,8 +560,12 @@ enum Snapshot {
         check(existing.error != nil && existing.stage == .existing, "Use a Brain I Already Have still refuses junk")
         existing.existingAddress = fourA[0]
         await existing.useExisting()
-        check(existing.error == nil && existing.stage == .claude && Keychain.get("connector-dashboard") == fourA[0],
-              "Use a Brain I Already Have takes a server connector")
+        check((existing.error ?? "").contains("one AI only") && existing.stage == .existing && Keychain.get("connector-dashboard") == fourA[3],
+              "Use a Brain I Already Have explains a server's Claude address and keeps the old one")
+        existing.existingAddress = fourA[3]
+        await existing.useExisting()
+        check(existing.error == nil && existing.stage == .claude && Keychain.get("connector-dashboard") == fourA[3],
+              "Use a Brain I Already Have takes a server's dashboard address")
         let pasted = "https://mybrain.example.com/b/AAAAAAAAAAAAAAAAAAAAAAAAAAAA/mcp"
         check(pasted.wholeMatch(of: /https:\/\/[a-z0-9]+\.supabase\.co\/functions\/v1\/brain\/[A-Za-z0-9_-]{20,}\/mcp/) == nil && BrainServer.isServer(pasted),
               "an https server connector is accepted by Use a Brain I Already Have's check")
@@ -652,7 +656,137 @@ enum Snapshot {
         exit(failures == 0 ? 0 : 1)
     }
 
+    /// BRAIN_TEST_MOVE=website with BRAIN_TEST_KEYCHAIN=1, BRAIN_TEST_SERVER=<serve.py --demo with a password, the
+    /// Brain website>, BRAIN_TEST_WEBSITE_PASSWORD=<its password>, BRAIN_TEST_SERVER_URL=<a local Brain Server> and
+    /// BRAIN_TEST_PEOPLE=name:password,name:password: signs in to the website the way the app does, then moves
+    /// from it to the server (two refused tries first), checks the data and server mode, and switches back.
+    /// Prints checks and counts only. Exits 1 if any check fails.
+    static func runWebsiteMove(_ model: AppModel) async {
+        let env = ProcessInfo.processInfo.environment
+        var failures = 0
+        func say(_ s: String) { print("WEBMOVE \(s)"); fflush(stdout) }
+        func check(_ ok: Bool, _ what: String) {
+            if !ok { failures += 1 }
+            say("\(ok ? "PASS" : "FAIL") \(what)")
+        }
+        func rows(_ data: Data?, _ key: String) -> [Int: [String: Any]] {
+            let r = data.flatMap { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?[key] as? [[String: Any]] } ?? []
+            return Dictionary(r.compactMap { x in (x["id"] as? Int).map { ($0, x) } }, uniquingKeysWith: { a, _ in a })
+        }
+        guard TestStore.on, env["BRAIN_TEST_SERVER"] != nil, let serverText = env["BRAIN_TEST_SERVER_URL"],
+              let websitePassword = env["BRAIN_TEST_WEBSITE_PASSWORD"] else {
+            say("needs BRAIN_TEST_KEYCHAIN, BRAIN_TEST_SERVER, BRAIN_TEST_WEBSITE_PASSWORD and BRAIN_TEST_SERVER_URL"); exit(1)
+        }
+        let people = (env["BRAIN_TEST_PEOPLE"] ?? "").split(separator: ",").map { $0.split(separator: ":", maxSplits: 1).map(String.init) }
+        guard people.count >= 2, people.allSatisfy({ $0.count == 2 }) else { say("needs BRAIN_TEST_PEOPLE with two people"); exit(1) }
+        let (a, b) = (people[0], people[1])
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap-server")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // A Debug build shares the real app's cookie stores: clear the test website's (this Mac's address only).
+        func forgetTestCookies() async {
+            guard let host = Brain.server.host(), host == "127.0.0.1" || host == "localhost" else { return }
+            await MapBridge.forgetCookies()
+            for c in HTTPCookieStorage.shared.cookies ?? [] where c.domain == host { HTTPCookieStorage.shared.deleteCookie(c) }
+        }
+        await forgetTestCookies()
+
+        // Website mode, signed in the way the app's sign-in screen does it
+        Brain.isLocal = false
+        let noToken = try? await BrainAPI(token: "").request("GET", "api/memories")
+        check(noToken == nil, "the website refuses reads without this Mac's token")
+        do { try await model.signIn(password: websitePassword) } catch { say("sign-in to the website failed"); exit(1) }
+        guard let token = Keychain.token else { say("no app token"); exit(1) }
+        check(!Brain.isLocal && model.connected && BrainServer.labels.allSatisfy { Keychain.get("connector-\($0)") == nil },
+              "this Mac is in website mode with no connector addresses")
+        let webM = rows(try? await BrainAPI(token: token).request("GET", "api/memories"), "memories")
+        let webT = rows(try? await BrainAPI(token: token).request("GET", "api/tasks?show=all"), "tasks")
+        check(!webM.isEmpty && !webT.isEmpty, "the website has \(webM.count) memories and \(webT.count) to-dos")
+        window(SettingsView().environment(model), 520, 760, dir.appending(path: "settings-website.png"))
+
+        func websiteUnchanged() -> Bool {
+            !Brain.isLocal && Keychain.token == token && model.connected
+                && BrainServer.labels.allSatisfy { Keychain.get("connector-\($0)") == nil }
+                && Keychain.get("website-app-token") == nil && Keychain.get("website-address") == nil
+                && MoveRecord.movedAt == nil && MoveRecord.movedFrom == nil
+        }
+
+        // Refused 1: a wrong password, at the sign-in step
+        let wrong = MoveModel()
+        check(wrong.fromWebsite, "the move knows it reads from a website")
+        wrong.address = serverText; wrong.name = a[0]; wrong.password = "wrong-wrong-wrong-wrong"
+        await wrong.run()
+        check(wrong.stage == .moving && (wrong.error ?? "").contains("don't match") && (wrong.error ?? "").contains("still using your Brain website"),
+              "a wrong server password stops the move plainly")
+        check(websiteUnchanged(), "and changes nothing on this Mac")
+
+        // Refused 2: person A's Brain already has a note of its own
+        if let sa = try? await BrainServer.signIn(BrainServer.address(serverText)!, name: a[0], password: a[1]),
+           let base = sa.connectors["dashboard"].flatMap(LocalBrain.connectorBase) {
+            let (status, _) = (try? await LocalBrain.send("POST", "api/memories", try JSONSerialization.data(withJSONObject: ["content": "A note written on the server first"]), to: base)) ?? (0, Data())
+            check(status == 201, "person A has a note of their own")
+        } else { check(false, "person A has a note of their own") }
+        let full = MoveModel()
+        full.address = serverText; full.name = a[0]; full.password = a[1]
+        await full.run()
+        check(full.stage == .moving && (full.error ?? "").contains("aren't from this one"), "a move into a Brain with other notes is refused")
+        check(websiteUnchanged(), "and changes nothing on this Mac")
+        window(MoveToServerSheet(move: full).environment(model), 500, 560, dir.appending(path: "move-website-refused.png"))
+
+        // The move, into person B
+        let move = MoveModel()
+        move.address = serverText; move.name = b[0]; move.password = b[1]
+        window(MoveToServerSheet(move: move).environment(model), 500, 560, dir.appending(path: "move-website-form.png"))
+        await move.run()
+        check(move.stage == .done && move.error == nil, "the move from the website finishes")
+        if let e = move.error { say("  \(e)") }
+        check(move.moved.memories == webM.count && move.moved.tasks == webT.count, "it reports \(move.moved.memories) memories and \(move.moved.tasks) to-dos")
+        check(Brain.isLocal && BrainServer.inUse && BrainServer.labels.allSatisfy { BrainServer.isServer(Keychain.get("connector-\($0)")) },
+              "this Mac is in server mode with four server addresses")
+        check(Keychain.token == nil && Keychain.get("website-app-token") == token && Keychain.get("website-address") == Brain.server.absoluteString,
+              "the website sign-in is kept under its own names for Switch Back")
+        check(MoveRecord.movedFrom == .website && MoveRecord.movedAt.map { abs($0.timeIntervalSinceNow) < 120 } ?? false && MoveRecord.canSwitchBack,
+              "the switch date is saved and Switch Back is offered")
+        check((move.claudeCode ?? "").hasPrefix("Test run"), "Claude Code is left alone on a test run")
+        // Read the way the app now does (BrainAPI goes to this Mac's own connector code, then the server)
+        let srvM = rows(try? await BrainAPI(token: Keychain.token ?? "").request("GET", "api/memories"), "memories")
+        let srvT = rows(try? await BrainAPI(token: Keychain.token ?? "").request("GET", "api/tasks?show=all"), "tasks")
+        func same(_ x: Any?, _ y: Any?) -> Bool { "\(x ?? NSNull())" == "\(y ?? NSNull())" }
+        func sameTime(_ x: Any?, _ y: Any?) -> Bool { String("\(x ?? "")".prefix(19)) == String("\(y ?? "")".prefix(19)) }
+        check(Set(srvM.keys) == Set(webM.keys) && Set(srvT.keys) == Set(webT.keys), "the server has the same memory and to-do ids")
+        check(webM.allSatisfy { id, r in ["content", "category", "source"].allSatisfy { same(srvM[id]?[$0], r[$0]) }
+                                        && ["created_at", "updated_at"].allSatisfy { sameTime(srvM[id]?[$0], r[$0]) } },
+              "every memory's text, topic, source and times match")
+        check(webT.allSatisfy { id, r in ["title", "notes", "due", "priority", "done", "source"].allSatisfy { same(srvT[id]?[$0], r[$0]) }
+                                        && ["created_at", "done_at"].allSatisfy { sameTime(srvT[id]?[$0], r[$0]) } },
+              "every to-do matches")
+        let gen = model.generation
+        await windowAfterTasks(MoveToServerSheet(move: move).environment(model), 500, 820, dir.appending(path: "move-website-done.png"))
+        check(model.generation > gen && model.connected, "the finish screen reloads the app from the server")
+        await windowAfterTasks(SettingsView().environment(model), 520, 900, dir.appending(path: "settings-after-website-move.png"))
+
+        // Switch Back to the website
+        check(MoveRecord.switchBack(), "Switch Back works")
+        check(!Brain.isLocal && Keychain.token == token && BrainServer.labels.allSatisfy { Keychain.get("connector-\($0)") == nil },
+              "Switch Back restores website mode and this Mac's token")
+        check(Keychain.get("website-app-token") == nil && Keychain.get("website-address") == nil && MoveRecord.movedAt == nil
+              && MoveRecord.movedFrom == nil && !MoveRecord.canSwitchBack, "Switch Back forgets the saved copies")
+        model.reconnect()
+        let backM = rows(try? await BrainAPI(token: Keychain.token ?? "").request("GET", "api/memories"), "memories")
+        let backT = rows(try? await BrainAPI(token: Keychain.token ?? "").request("GET", "api/tasks?show=all"), "tasks")
+        check(Set(backM.keys) == Set(webM.keys) && Set(backT.keys) == Set(webT.keys)
+              && webM.allSatisfy { id, r in same(backM[id]?["content"], r["content"]) && same(backM[id]?["updated_at"], r["updated_at"]) }
+              && webT.allSatisfy { id, r in same(backT[id]?["updated_at"], r["updated_at"]) },
+              "the app reads the website again, and its Brain is unchanged")
+
+        model.connected = false     // stops the map asking the website for a fresh session
+        await forgetTestCookies()
+        say(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
+        say("SNAPSHOTS \(dir.path)")
+        exit(failures == 0 ? 0 : 1)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_MOVE"] == "website" { return await runWebsiteMove(model) }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_MOVE"] != nil { return await runServer(model) }
         if localTest, ProcessInfo.processInfo.environment["BRAIN_TEST_MIRROR"] != nil { return await runMirrorLocal(model, brain) }
         if localTest { return await runLocal(model, brain) }
