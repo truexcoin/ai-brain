@@ -51,12 +51,20 @@ final class Updater {
         return false
     }
 
-    /// At launch: checks at most once a day, quietly.
+    private var launchChecked = false
+
+    /// Once per launch: asks GitHub for a newer version and, if there is one, installs it and restarts.
+    /// The download is only installed if it's signed by the same team as this copy (see verify).
+    /// If installing fails, the update prompt stays up with the reason and an Install button.
     func checkIfDue() {
-        guard automatic, Self.repo != nil else { return }
-        let last = UserDefaults.standard.double(forKey: "updateChecked")
-        guard Date().timeIntervalSince1970 - last > 20 * 3600 else { return }
-        Task { await check(quiet: true) }
+        guard automatic, Self.repo != nil, !launchChecked else { return }
+        launchChecked = true
+        Task {
+            await check(quiet: true)
+            guard available != nil, automatic, !installing, !restarting else { return }
+            dismissed = nil
+            await install()
+        }
     }
 
     func check(quiet: Bool = false, inSettings: Bool = false) async {
@@ -226,8 +234,8 @@ struct UpdateSheet: View {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.down.circle.fill").font(.system(size: 30)).foregroundStyle(Color(hex: "#a597ff"))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Brain \(updater.available?.version ?? "") is available").font(.title2.bold())
-                    Text("You have \(Updater.current). Brain restarts when it's installed.").foregroundStyle(.secondary)
+                    Text(updater.installing ? "Updating to Brain \(updater.available?.version ?? "")" : "Brain \(updater.available?.version ?? "") is available").font(.title2.bold())
+                    Text(updater.installing ? "Brain restarts in a moment." : "You have \(Updater.current). Brain restarts when it's installed.").foregroundStyle(.secondary)
                 }
             }
             if let notes = updater.available?.notes, !notes.isEmpty {
@@ -263,14 +271,15 @@ struct UpdateSettings: View {
     var body: some View {
         LabeledContent("Version") { Text(Updater.current).foregroundStyle(.secondary) }
         if Updater.repo != nil {
-            Toggle("Check for updates automatically", isOn: $auto)
+            Toggle("Update automatically", isOn: $auto)
                 .onChange(of: auto) { _, on in updater.automatic = on }
             HStack {
                 Button(updater.checking ? "Checking…" : "Check Now") { Task { await updater.check(inSettings: true) } }
                     .disabled(updater.checking)
                 if let n = updater.settingsNotice { Text(n).font(.caption).foregroundStyle(.secondary) }
             }
-            Text("Brain asks GitHub once a day whether there's a new version. Nothing is installed until you click Install.")
+            Text(auto ? "Each time Brain opens, it asks GitHub for a new version. If there is one, Brain downloads it, checks its signature, installs it and restarts."
+                      : "Brain doesn't check for updates. Use Check Now, or Brain > Check for Updates…")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

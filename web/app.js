@@ -993,6 +993,7 @@ function sky(canvas) {
 function start() {
   refreshClaude()
   $('list').replaceChildren(...Array.from({ length: 6 }, () => Object.assign(document.createElement('li'), { className: 'skeleton' })))
+  refreshQuestions()
   load().then(fillTopics).then(() => loadAutoTidy()).then(() => { if (tab === 'tidy') showAutoLeft() })
 }
 
@@ -1025,7 +1026,7 @@ function hslToHex(h, s, l) {
 // ---------------------------------------------------------------------------------------------
 // Tabs: Memories, Ask, Tidy
 
-const TABS = ['memories', 'ask', 'tidy']
+const TABS = ['memories', 'ask', 'tidy', 'questions']
 let tab = 'memories'
 
 function showTab(name, { focus = false } = {}) {
@@ -1044,6 +1045,7 @@ function showTab(name, { focus = false } = {}) {
   if (name === 'ask' && askCited.size && state.results === null) map.setMatches(new Map([...askCited].map((id) => [id, 0.95])))
   if (focus && name === 'ask' && !askInput.disabled) askInput.focus()
   if (name === 'tidy') showAutoLeft()
+  if (name === 'questions') refreshQuestions()
 }
 for (const t of TABS) $(`tabbtn-${t}`).addEventListener('click', () => showTab(t, { focus: true }))
 document.querySelector('.tabs').addEventListener('keydown', (e) => {
@@ -1068,7 +1070,7 @@ async function refreshClaude() {
 
 function renderClaudeState() {
   const on = !!claudeInfo?.on
-  for (const id of ['tab-ask', 'tab-tidy']) {
+  for (const id of ['tab-ask', 'tab-tidy', 'tab-questions']) {
     const panel = $(id)
     let note = panel.querySelector('.claude-off')
     if (!on && !note) {
@@ -1080,6 +1082,7 @@ function renderClaudeState() {
   }
   askInput.disabled = askSend.disabled = !on || askBusy
   $('tidy-run').disabled = !on || tidyBusy
+  renderQuizPanel()
   renderMeta()
 }
 
@@ -1103,6 +1106,7 @@ function claudeErrorText(code) {
     case 'refused': return 'Claude declined to answer that one. Try asking another way.'
     case 'unreachable': return 'Couldn’t reach Claude. Check your connection and try again.'
     case 'signed_out': return 'You were signed out. Sign in again to continue.'
+    case 'stale': return 'These questions were answered or replaced on another device. Start a new round.'
     default: return 'Something went wrong asking Claude. Try again.'
   }
 }
@@ -1166,6 +1170,9 @@ function resetClaudeViews() {
   $('tidy-list').replaceChildren()
   $('tidy-status').textContent = ''
   $('tidy-intro').hidden = false
+  if (qstage.open) qstage.close()
+  quiz.status = null
+  quiz.answers = null
   claudeInfo = null
   showTab('memories')
 }
@@ -1830,4 +1837,256 @@ function resetImport() {
   $('imp-error').textContent = ''
   $('imp-progress').textContent = ''
   $('imp-copied').textContent = ''
+}
+
+// ---------------------------------------------------------------------------------------------
+// Questions: Claude asks 5 questions about one part of your life; the answers go straight into
+// the Brain. The round lives on the server (shared with the Mac app); answers stay on this page
+// until the round is sent.
+
+const qstage = $('qstage')
+const qbody = $('qcard-body')
+const quiz = { status: null, busy: false, answers: null, idx: 0, view: null }
+
+async function refreshQuestions() {
+  const r = await api('/questions').catch(() => null)
+  if (r?.status === 404) {   // the public demo has no Questions
+    document.documentElement.classList.add('no-quiz')
+    $('tabbtn-questions').hidden = true
+    if (tab === 'questions') showTab('memories')
+    return
+  }
+  if (r?.ok && r.data && typeof r.data === 'object') quiz.status = r.data
+  renderQuizPanel()
+}
+
+function quizRound() {
+  const rnd = quiz.status?.round
+  return rnd && typeof rnd.id === 'string' && Array.isArray(rnd.questions) && rnd.questions.length ? rnd : null
+}
+
+function quizAnswers(rnd) {
+  if (!quiz.answers || quiz.answers.round !== rnd.id) {
+    quiz.answers = { round: rnd.id, list: rnd.questions.map(() => '') }
+    quiz.idx = 0
+  }
+  return quiz.answers.list
+}
+
+function renderQuizPanel() {
+  const st = quiz.status, rnd = quizRound(), on = !!claudeInfo?.on
+  const has = st && (st.rounds > 0 || st.answered > 0)
+  $('quiz-stats').hidden = !has
+  if (st) {
+    $('quiz-answered').textContent = String(st.answered ?? 0)
+    $('quiz-learned').textContent = String(st.learned ?? 0)
+    $('quiz-rounds').textContent = String(st.rounds ?? 0)
+  }
+  const done = rnd ? quizAnswers(rnd).filter((a) => a.trim()).length : 0
+  $('quiz-start').textContent = rnd ? (done ? `Continue “${rnd.title}”` : `Answer “${rnd.title}”`) : has ? 'Next Round' : 'Start'
+  $('quiz-start').disabled = !on || quiz.busy
+  $('quiz-other').hidden = !rnd
+  $('quiz-other').disabled = !on || quiz.busy
+  const w = $('quiz-waiting')
+  w.hidden = !rnd
+  if (rnd) w.textContent = done ? `${done} of ${rnd.questions.length} answered so far.` : `${rnd.questions.length} questions are waiting.`
+}
+
+$('quiz-start').addEventListener('click', () => (quizRound() ? openStage() : newRound(false)))
+$('quiz-other').addEventListener('click', () => newRound(true))
+$('qstage-close').addEventListener('click', () => qstage.close())
+qstage.addEventListener('close', () => { quiz.view = null; renderQuizPanel() })
+qstage.addEventListener('click', (e) => { if (e.target === qstage && quiz.view !== 'saving') qstage.close() })
+qstage.addEventListener('cancel', (e) => { if (quiz.view === 'saving') e.preventDefault() })
+
+function openStage() {
+  if (!qstage.open) { qbody.replaceChildren(); qstage.showModal() }
+  const rnd = quizRound()
+  if (!rnd) return
+  const list = quizAnswers(rnd)
+  quiz.idx = Math.min(quiz.idx, list.length - 1)
+  showQuestion()
+}
+
+/** Replaces the card's contents with a short move in depth: the old one sinks, the new one surfaces. */
+function swapCard(build, { focus } = {}) {
+  const put = () => {
+    qbody.replaceChildren(...build())
+    if (focus) qbody.querySelector(focus)?.focus()
+  }
+  if (reducedMotion || !qbody.animate || !qbody.childElementCount) { put(); return }
+  const out = qbody.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(0.96) translateY(-6px)' }],
+    { duration: 150, easing: 'ease-in', fill: 'forwards' })
+  out.finished.catch(() => {}).then(() => {
+    out.cancel()
+    put()
+    qbody.animate([{ opacity: 0, transform: 'scale(1.035) translateY(10px)' }, { opacity: 1, transform: 'none' }],
+      { duration: 340, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' })
+  })
+}
+
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag)
+  if (cls) n.className = cls
+  if (text !== undefined) n.textContent = text
+  return n
+}
+function btn(text, cls, onClick) {
+  const b = el('button', `btn ${cls}`, text)
+  b.type = 'button'
+  b.addEventListener('click', onClick)
+  return b
+}
+
+function renderDots(n, at, done) {
+  $('qstage-dock').hidden = !n
+  $('qdots').replaceChildren(...Array.from({ length: n }, (_, i) => {
+    const li = el('li', `qdot${i < at || done ? ' is-done' : ''}${i === at && !done ? ' is-now' : ''}`)
+    li.append(el('span', 'sr-only', i < at || done ? `Question ${i + 1}, done` : i === at ? `Question ${i + 1}, current` : `Question ${i + 1}`))
+    return li
+  }))
+}
+
+function showQuestion() {
+  const rnd = quizRound()
+  if (!rnd) return
+  const list = quizAnswers(rnd), i = quiz.idx, q = rnd.questions[i]
+  quiz.view = 'ask'
+  $('qstage-title').textContent = `${rnd.title} · ${i + 1} of ${rnd.questions.length}`
+  renderDots(rnd.questions.length, i, false)
+  swapCard(() => {
+    const h = el('h2', 'qcard__q', q.text)
+    h.id = 'qcard-q'
+    const why = el('p', 'qcard__why', q.why ? `This fills in ${q.why.replace(/\.$/, '')}.` : '')
+    const box = el('textarea', 'input qcard__input')
+    box.rows = 3
+    box.maxLength = 1000
+    box.placeholder = 'Say as much or as little as you like…'
+    box.setAttribute('aria-labelledby', 'qcard-q')
+    box.setAttribute('enterkeyhint', i === list.length - 1 ? 'done' : 'next')
+    box.value = list[i]
+    box.addEventListener('input', () => { list[i] = box.value; next.textContent = nextLabel() })
+    box.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); go(1) }
+    })
+    const last = i === list.length - 1
+    const nextLabel = () => (last ? (list.some((a) => a.trim()) ? 'Save Answers' : 'Finish') : 'Next')
+    const go = (d) => {
+      list[i] = box.value
+      if (d > 0 && last) { submitRound(); return }
+      quiz.idx = Math.max(0, Math.min(list.length - 1, i + d))
+      showQuestion()
+    }
+    const next = btn(nextLabel(), 'btn--primary', () => go(1))
+    const skip = btn('Skip', 'btn--ghost', () => { list[i] = ''; box.value = ''; go(1) })
+    const row = el('div', 'qcard__actions')
+    if (i > 0) row.append(btn('Back', 'btn--ghost qcard__back', () => go(-1)))
+    else if (!list.some((a) => a.trim())) row.append(btn('Different Topic', 'btn--ghost qcard__back', () => newRound(true)))
+    row.append(skip, next)
+    const hint = el('p', 'qcard__hint', 'Return for the next question. Shift-Return for a new line.')
+    return [h, why, box, row, hint]
+  }, { focus: '.qcard__input' })
+}
+
+function showWaiting(text) {
+  quiz.view = 'saving'
+  swapCard(() => {
+    const w = el('div', 'qcard__wait')
+    w.append(el('span', 'qcard__pulse'), el('p', 'qcard__waittext', text))
+    return [w]
+  })
+}
+
+function showProblem(code, retry) {
+  quiz.view = 'error'
+  $('qstage-dock').hidden = true
+  swapCard(() => {
+    const row = el('div', 'qcard__actions')
+    if (retry) row.append(btn('Try Again', 'btn--primary', retry))
+    row.append(btn('Close', 'btn--ghost', () => qstage.close()))
+    return [el('h2', 'qcard__q qcard__q--small', claudeErrorText(code)), row]
+  }, { focus: '.btn' })
+}
+
+async function newRound(skip) {
+  if (quiz.busy || !claudeInfo?.on) return
+  quiz.busy = true
+  renderQuizPanel()
+  if (!qstage.open) { qbody.replaceChildren(); qstage.showModal() }
+  $('qstage-title').textContent = skip ? 'A different topic' : 'New round'
+  renderDots(0)
+  showWaiting('Reading your Brain for something worth asking…')
+  let found = null
+  const err = await streamApi('/questions/new', { skip }, (ev) => {
+    if (ev.t === 'result' && ev.round) { found = ev.round; if (ev.status) quiz.status = ev.status }
+  })
+  quiz.busy = false
+  if (err || !found) {
+    renderQuizPanel()
+    if (qstage.open) showProblem(err ?? 'failed', () => newRound(skip))
+    return
+  }
+  quiz.status = { ...(quiz.status ?? {}), round: found }
+  quiz.answers = null
+  renderQuizPanel()
+  if (qstage.open) showQuestion()
+}
+
+async function submitRound() {
+  const rnd = quizRound()
+  if (!rnd || quiz.busy) return
+  const list = quizAnswers(rnd)
+  const answers = rnd.questions.map((q, i) => ({ id: q.id, answer: list[i].trim() })).filter((a) => a.answer)
+  quiz.busy = true
+  renderDots(rnd.questions.length, rnd.questions.length, true)
+  $('qstage-title').textContent = rnd.title
+  showWaiting(answers.length ? 'Saving what you told me…' : 'Closing this round…')
+  let saved = null
+  const err = await streamApi('/questions/answer', { round: rnd.id, answers }, (ev) => {
+    if (ev.t === 'result' && Array.isArray(ev.saved)) { saved = ev.saved; if (ev.status) quiz.status = ev.status }
+  })
+  quiz.busy = false
+  if (err || !saved) {
+    if (err === 'stale') { await refreshQuestions(); quiz.answers = null }
+    renderQuizPanel()
+    if (qstage.open) showProblem(err ?? 'failed', err === 'stale' ? () => newRound(false) : submitRound)
+    return
+  }
+  quiz.answers = null
+  quiz.idx = 0
+  renderQuizPanel()
+  if (saved.length) {
+    quiz.reload = load({ quiet: true }).then(fillTopics).catch(() => {})
+    sound.play('answer')
+  }
+  if (qstage.open) showSaved(rnd, saved, answers.length)
+}
+
+function showSaved(rnd, saved, answered) {
+  quiz.view = 'done'
+  $('qstage-title').textContent = rnd.title
+  swapCard(() => {
+    const items = saved.filter((s) => s && typeof s.content === 'string')
+    const head = el('h2', 'qcard__q qcard__q--small', items.length
+      ? `Your Brain learned ${items.length} ${items.length === 1 ? 'thing' : 'things'}.`
+      : answered ? 'Nothing new to save from that round.' : 'Round skipped.')
+    const ul = el('ul', 'qsaved')
+    for (const s of items) {
+      const li = el('li', 'qsaved__item')
+      li.style.setProperty('--c', colorOf(typeof s.category === 'string' ? s.category : 'general'))
+      const row = Number.isInteger(s.id) && s.id > 0 ? el('button', 'qsaved__open') : el('div', 'qsaved__open')
+      row.append(el('span', `qsaved__kind${s.kind === 'updated' ? ' is-upd' : ''}`, s.kind === 'updated' ? 'Updated' : 'New'),
+        el('span', 'qsaved__text', s.content))
+      if (row.tagName === 'BUTTON') {
+        row.type = 'button'
+        row.title = 'Show this memory'
+        row.addEventListener('click', async () => { qstage.close(); await quiz.reload; openMemory(s.id) })
+      }
+      li.append(row)
+      ul.append(li)
+    }
+    const row = el('div', 'qcard__actions')
+    row.append(btn('Done', 'btn--ghost', () => qstage.close()), btn('Next Round', 'btn--primary', () => newRound(false)))
+    return items.length ? [head, ul, row] : [head, row]
+  }, { focus: '.btn--primary' })
 }

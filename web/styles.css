@@ -914,9 +914,88 @@ html:not(.is-3d) .ornament { position: fixed; left: calc(var(--edge) * 2 + var(-
 .gate__card { background: rgba(34, 36, 48, 0.5); border-radius: 32px; }
 .gate__card > * { position: relative; z-index: 1; }
 
+/* --- Questions -------------------------------------------------------------------------------- */
+
+.quiz { overflow-y: auto; overscroll-behavior: contain; padding-bottom: 30px; }
+.quiz__intro { display: grid; justify-items: center; gap: 10px; padding: 26px 18px 8px; text-align: center; }
+.quiz__orb {
+  width: 64px; height: 64px; border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #fff 0 8%, #ffd6f0 18%, #c38bff 44%, #4b3bc7 78%, #1d1660);
+  box-shadow: 0 0 44px rgba(195, 139, 255, 0.5), 0 0 0 10px rgba(195, 139, 255, 0.08);
+}
+.quiz__stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; width: 100%; max-width: 330px; margin: 10px 0 4px; }
+.quiz__stats div { padding: 12px 6px 10px; border-radius: 18px; background: var(--glass); }
+.quiz__stats dt { color: var(--ink-3); font-size: 12.5px; }
+.quiz__stats dd { margin: 2px 0 0; font: 700 22px/1.1 var(--font-display); font-variant-numeric: tabular-nums; }
+.quiz__go { margin-top: 8px; min-width: 200px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quiz__waiting { margin: 0; color: var(--ink-2); font-size: 13.5px; }
+.quiz__fine { margin: 14px 0 0; max-width: 36ch; color: var(--ink-3); font-size: 12.5px; line-height: 1.5; }
+
+/* The question stage: the scene dims and blurs, one window floats in front of it. */
+.qstage {
+  position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 24px;
+  border: 0; background: transparent; color: var(--ink); overflow: auto;
+}
+.qstage[open] { display: grid; place-items: center; }
+.qstage::backdrop { background: radial-gradient(900px 600px at 50% 45%, rgba(40, 46, 90, 0.35), rgba(2, 3, 8, 0.72)); -webkit-backdrop-filter: blur(18px) saturate(140%); backdrop-filter: blur(18px) saturate(140%); }
+.qstage__float { position: relative; display: grid; justify-items: center; gap: 16px; width: min(640px, 100%); }
+.qcard {
+  position: relative; width: 100%; min-height: 320px; padding: 30px 38px 30px; border-radius: 40px;
+  background: rgba(40, 42, 56, 0.5); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+  box-shadow: 0 50px 120px -30px rgba(0, 0, 0, 0.85), 0 0 80px -30px rgba(159, 140, 255, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+.qcard::before {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none; background: var(--spec);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
+}
+.qcard > * { position: relative; }
+.qcard__topic { margin: 0 0 18px; color: var(--ink-3); font-size: 13.5px; font-weight: 600; }
+.qcard__body { display: grid; gap: 14px; transform-origin: 50% 40%; }
+.qcard__q { margin: 0; font: 650 clamp(23px, 3.2vw, 31px)/1.2 var(--font-display); letter-spacing: -0.02em; text-wrap: balance; }
+.qcard__q--small { font-size: clamp(20px, 2.6vw, 25px); }
+.qcard__why { margin: -4px 0 4px; color: var(--ink-3); font-size: 14px; }
+.qcard__why:empty { display: none; }
+.qcard__input { width: 100%; min-height: 96px; padding: 14px 16px; resize: vertical; font: 16px/1.5 var(--font); color: var(--ink); border-radius: 20px; }
+.qcard__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 4px; }
+.qcard__actions .btn { min-height: 44px; padding: 0 22px; border-radius: 999px; }
+.qcard__back { margin-right: auto; }
+.qcard__hint { margin: 0; color: var(--ink-3); font-size: 12.5px; text-align: right; }
+@media (hover: none) { .qcard__hint { display: none; } }
+.qcard__wait { display: grid; justify-items: center; gap: 18px; padding: 40px 0 30px; text-align: center; }
+.qcard__waittext { margin: 0; color: var(--ink-2); font-size: 16px; }
+.qcard__pulse {
+  width: 58px; height: 58px; border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #fff 0 8%, #ffd6f0 18%, #c38bff 44%, #4b3bc7 78%, #1d1660);
+  box-shadow: 0 0 50px rgba(195, 139, 255, 0.55); animation: qpulse 1.6s ease-in-out infinite;
+}
+@keyframes qpulse { 50% { transform: scale(1.12); opacity: 0.8; } }
+.qstage__close { position: absolute; top: -8px; right: -8px; z-index: 2; width: 44px; height: 44px; border-radius: 50%; background: rgba(40, 42, 56, 0.6); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16); color: var(--ink-2); }
+.qstage__close:hover { color: var(--ink); background: rgba(70, 72, 90, 0.7); }
+.qstage__dock { padding: 10px 16px; border-radius: 999px; background: rgba(40, 42, 56, 0.5); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); box-shadow: 0 20px 40px -20px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.14); }
+.qdots { display: flex; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.qdot { width: 9px; height: 9px; border-radius: 999px; background: rgba(255, 255, 255, 0.22); transition: width var(--dur-2) var(--ease-out), background var(--dur-2); }
+.qdot.is-done { background: rgba(255, 255, 255, 0.75); }
+.qdot.is-now { width: 26px; background: #fff; box-shadow: 0 0 12px rgba(255, 255, 255, 0.6); }
+.qsaved { display: grid; gap: 8px; max-height: 44vh; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.qsaved__item { border-radius: 18px; background: rgba(255, 255, 255, 0.06); box-shadow: inset 3px 0 0 var(--c); }
+.qsaved__open { display: flex; align-items: baseline; gap: 12px; width: 100%; padding: 12px 14px; border: 0; border-radius: inherit; background: none; color: inherit; font: inherit; text-align: left; }
+button.qsaved__open { cursor: pointer; transition: background var(--dur-1); }
+button.qsaved__open:hover { background: rgba(255, 255, 255, 0.07); }
+.qsaved__kind { flex: none; padding: 2px 9px; border-radius: 999px; background: rgba(90, 240, 168, 0.16); color: #9dffd0; font-size: 12px; font-weight: 650; }
+.qsaved__kind.is-upd { background: rgba(159, 216, 255, 0.16); color: #c4e7ff; }
+.qsaved__text { font-size: 15px; line-height: 1.45; }
+@media (max-width: 860px) {
+  .qstage { padding: 12px; }
+  .qcard { padding: 24px 20px 22px; border-radius: 30px; min-height: 0; }
+  .qstage__close { top: -4px; right: -4px; }
+}
+@media (max-width: 520px) { .rail .tabs__tab svg { display: none; } }
+@media (max-width: 860px) { .no-quiz .rail .tabs__glow { width: calc((100% - 12px) / 3); } }
+@media (prefers-reduced-motion: reduce) { .qcard__pulse { animation: none; } .qdot { transition: none; } }
+
 /* Reduced transparency: solid panels, same layout. */
 @media (prefers-reduced-transparency: reduce) {
-  .glass, .rail, .panel, .ornament, .search input, .tip, .sheet, .gate__card, .toast, .nlabel { background: #1b1d26; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .glass, .rail, .panel, .ornament, .search input, .tip, .sheet, .gate__card, .toast, .nlabel, .qcard, .qstage__dock, .qstage__close { background: #1b1d26; -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
 
 /* --- Phones and narrow windows: the scene on top, the menu becomes a strip, the panel flows --- */
@@ -945,10 +1024,10 @@ html:not(.is-3d) .ornament { position: fixed; left: calc(var(--edge) * 2 + var(-
     background: rgba(14, 15, 22, 0.6); box-shadow: 0 1px 0 var(--line);
   }
   .rail::before, .panel::before { display: none; }
-  .rail .tabs { grid-template-columns: repeat(3, 1fr); padding: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); }
-  .rail .tabs__tab { justify-content: center; min-height: 38px; border-radius: 999px; font-size: 14px; gap: 7px; }
+  .rail .tabs { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); }
+  .rail .tabs__tab { justify-content: center; min-height: 38px; padding: 0 4px; border-radius: 999px; font-size: 13.5px; gap: 6px; }
   .rail .tabs__tab svg { width: 16px; height: 16px; }
-  .rail .tabs__glow { top: 4px; left: 4px; width: calc((100% - 12px) / 3); height: 38px; border-radius: 999px; transform: translateX(calc(var(--tab, 0) * (100% + 2px))); }
+  .rail .tabs__glow { top: 4px; left: 4px; width: calc((100% - 14px) / 4); height: 38px; border-radius: 999px; transform: translateX(calc(var(--tab, 0) * (100% + 2px))); }
   .railbtn, .rail__head { display: none; }
   .chips--rail { flex-direction: row; overflow-x: auto; overflow-y: hidden; padding: 0; gap: 6px; mask-image: linear-gradient(to right, #000 calc(100% - 30px), transparent); }
   .chips--rail .chip { width: auto; flex: none; min-height: 36px; padding: 0 12px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); }

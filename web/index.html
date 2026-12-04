@@ -83,6 +83,8 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM19 15l.9 2.1 2.1.9-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></svg>Ask</button>
         <button class="tabs__tab" role="tab" id="tabbtn-tidy" aria-controls="tab-tidy" aria-selected="false" tabindex="-1" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4l6 6M4 20l9.5-9.5M17 3l4 4-3 1-2-2zM6 14l-2 6 6-2"/></svg>Tidy</button>
+        <button class="tabs__tab" role="tab" id="tabbtn-questions" aria-controls="tab-questions" aria-selected="false" tabindex="-1" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z"/><path d="M10 8.6a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9v.4M12 13.6v.1"/></svg>Questions</button>
         <span class="tabs__glow" aria-hidden="true"></span>
       </div>
       <button class="railbtn" id="import-btn" type="button">
@@ -144,8 +146,41 @@
         <p class="tidy__status" id="tidy-status" role="status"></p>
         <ol class="tidy__list" id="tidy-list"></ol>
       </div>
+
+      <div class="tabpanel quiz" id="tab-questions" role="tabpanel" aria-labelledby="tabbtn-questions" hidden>
+        <div class="quiz__intro">
+          <span class="quiz__orb" aria-hidden="true"></span>
+          <h3 class="ask__title">Get to know you</h3>
+          <p class="ask__text">Claude asks 5 questions about one part of your life, each a little more personal than the last. Your answers go straight into your Brain, so every assistant knows you better.</p>
+          <dl class="quiz__stats" id="quiz-stats" hidden>
+            <div><dt>Answered</dt><dd id="quiz-answered">0</dd></div>
+            <div><dt>Learned</dt><dd id="quiz-learned">0</dd></div>
+            <div><dt>Rounds</dt><dd id="quiz-rounds">0</dd></div>
+          </dl>
+          <button class="btn btn--primary quiz__go" id="quiz-start" type="button">Start</button>
+          <button class="btn btn--ghost" id="quiz-other" type="button" hidden>Different Topic</button>
+          <p class="quiz__waiting" id="quiz-waiting" hidden></p>
+          <p class="quiz__fine">Skip anything you don’t want to answer. It never asks for passwords or account numbers, and drops them if you type one.</p>
+        </div>
+        <p class="tidy__status" id="quiz-status" role="status"></p>
+      </div>
     </section>
   </main>
+
+  <dialog class="qstage" id="qstage" aria-labelledby="qstage-title">
+    <div class="qstage__float">
+      <button class="iconbtn qstage__close" id="qstage-close" type="button" aria-label="Close questions">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+      <section class="qcard" id="qcard" aria-live="polite">
+        <p class="qcard__topic" id="qstage-title"></p>
+        <div class="qcard__body" id="qcard-body"></div>
+      </section>
+      <div class="qstage__dock" id="qstage-dock">
+        <ol class="qdots" id="qdots" aria-label="Progress"></ol>
+      </div>
+    </div>
+  </dialog>
 
   <dialog class="sheet" id="compose" aria-labelledby="compose-title">
     <form method="dialog" class="sheet__body" id="compose-form">

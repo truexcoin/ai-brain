@@ -230,8 +230,141 @@ enum Snapshot {
         exit(0)
     }
 
+    /// BRAIN_TEST_QUESTIONS=1 with BRAIN_TEST_SERVER=<a demo server> and BRAIN_TEST_QUESTIONS_FILE=<a scratch
+    /// file>: a round of Questions end to end against the demo, the "this Mac" checks and store, and the
+    /// panel and card drawn in each state. Never point it at a real Brain.
+    static func runQuestions(_ model: AppModel, _ brain: BrainModel) async {
+        func say(_ s: String) { print("Q \(s)"); fflush(stdout) }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func shot(_ name: String, _ w: CGFloat = 1320, _ h: CGFloat = 840) {
+            window(MainView().environment(model).environment(brain), w, h, dir.appending(path: "q-\(name).png"))
+        }
+
+        // The checks "this Mac" uses, with no Claude.
+        say("secret: card \(Prompts.looksSecret("my card is 4111 1111 1111 1111")) pin \(Prompts.looksSecret("my PIN is 1234")) "
+            + "spin \(Prompts.looksSecret("I spin records")) key \(Prompts.looksSecret("sk-ant-abc")) plain \(Prompts.looksSecret("I surf at dawn"))")
+        let raw: [String: Any] = ["topic": "Sport!!", "title": "  Surfing   mornings ", "questions": [
+            ["text": "Where do you surf most?", "why": "place"], ["text": "short", "why": ""],
+            ["text": "What's your password?", "why": "no"], ["text": "Who taught you to surf?", "why": "people"],
+            ["text": "What board do you ride?", "why": "gear"], ["text": "When did you start?", "why": "history"],
+            ["text": "How does a good session feel?", "why": "feelings"], ["text": "What scares you out there?", "why": "x"]]]
+        if let r = Prompts.checkRound(raw) {
+            say("checkRound: topic \(r.topic) title \(r.title) count \(r.questions.count) ids \(r.questions.map(\.id)) first \(r.questions[0].text)")
+        } else { say("checkRound: nil (bad)") }
+        say("checkRound too few: \(Prompts.checkRound(["topic": "x", "title": "x", "questions": [["text": "Where do you surf most?", "why": ""]]]) == nil ? "nil" : "kept (bad)")")
+        let mems: [[String: Any]] = [["id": 1, "content": "Alex surfs."], ["id": 2, "content": "Alex likes tea."]]
+        let changes = Prompts.checkChanges([
+            ["kind": "add", "id": 0, "content": "Alex surfs at dawn because the water is calm.", "category": "Sport"],
+            ["kind": "add", "id": 0, "content": "alex   SURFS.", "category": "sport"],
+            ["kind": "add", "id": 0, "content": "Alex's card is 4111 1111 1111 1111.", "category": "money"],
+            ["kind": "update", "id": 2, "content": "Alex likes green tea, no sugar.", "category": "preference"],
+            ["kind": "update", "id": 2, "content": "Alex likes black tea.", "category": "preference"],
+            ["kind": "update", "id": 99, "content": "Unknown id.", "category": "x"],
+            ["kind": "forget", "id": 1, "content": "nope", "category": "x"],
+        ], memories: mems, topic: "sport")
+        say("checkChanges: \(changes.map { "\($0["kind"]!)#\($0["id"]!)/\($0["category"]!)" })")
+        say("learnPrompt: \(Prompts.learnPrompt(topic: "sport", pairs: [("Where?", "The  north\nbeach")]).replacingOccurrences(of: "\n", with: " | "))")
+        say("questionsPrompt ends: \(Prompts.questionsPrompt(asked: ["a"], recent: [], skipped: ["health"]).suffix(80).replacingOccurrences(of: "\n", with: " | "))")
+        // The store.
+        let store = LocalQuestions.shared
+        let started = store.startRound(Prompts.checkRound(raw)!)
+        let ctx = store.context(skip: true)
+        say("store: id length \(started.id.count) current \(store.current(started.id) != nil) wrong id \(store.current("nope") == nil ? "nil" : "found (bad)") asked \(ctx.asked.count) recent \(ctx.recent) skipped \(ctx.skipped)")
+        say("store busy: first claim \(store.claim()) second \(store.claim())")
+        store.release()
+        store.finish(answered: 3, learned: 4)
+        if let f = ProcessInfo.processInfo.environment["BRAIN_TEST_QUESTIONS_FILE"] {
+            let perms = (try? FileManager.default.attributesOfItem(atPath: f)[.posixPermissions] as? Int) ?? -1
+            let text = (try? String(contentsOfFile: f, encoding: .utf8)) ?? ""
+            say("store file perms \(String(perms, radix: 8)) round cleared \(text.contains("\"round\"") == false || text.contains("\"round\":null")) status \(store.status().filter { $0.key != "round" })")
+            LocalQuestions.erase()
+            say("store erased: file exists \(FileManager.default.fileExists(atPath: f)) status answered \(store.status()["answered"] ?? "?")")
+        }
+
+        // Against the demo server.
+        await brain.load()
+        await model.refresh()
+        model.pane = .questions
+        await brain.loadQuestions()
+        say("status: round \(brain.qRound?.title ?? "none") answered \(brain.qAnswered) learned \(brain.qLearned) rounds \(brain.qRounds) error \(brain.qError ?? "none")")
+        if brain.qRound != nil {     // a round left over from an earlier run: answer nothing to clear it
+            await brain.submitAnswers()
+            say("cleared leftover round: saved \(brain.qLearnedNow?.count ?? -1) error \(brain.qError ?? "none")")
+            brain.qLearnedNow = nil
+        }
+        shot("panel-start")
+        shot("panel-start-1000", 1000, 620)
+        brain.questionsOpen = true
+        brain.qLoading = true
+        shot("card-loading")
+        brain.qLoading = false
+        await brain.newRound()
+        guard let round = brain.qRound else { say("no round: \(brain.qError ?? "-")"); exit(1) }
+        say("round: \(round.title) topic \(round.topic) questions \(round.questions.count) left \(brain.claudeLeft ?? -1)")
+        for q in round.questions { say("   \(q.id). \(q.text)  (\(q.why))") }
+        brain.qIndex = 0
+        shot("card-q1")
+        brain.qAnswers[round.questions[0].id] = "Mostly at the north beach, before school, because it's empty then."
+        brain.qAnswers[round.questions[1].id] = "My cousin Sam taught me when I was twelve."
+        brain.qIndex = 2
+        shot("card-q3")
+        shot("card-q3-1000", 1000, 620)
+        brain.qAnswers[round.questions[3].id] = "A 6'2 shortboard. My card is 4111 1111 1111 1111 by the way."
+        brain.questionsOpen = false
+        shot("panel-continue")
+        brain.questionsOpen = true
+
+        // A different topic replaces the round (and forgets what was typed).
+        await brain.newRound(skip: true)
+        say("different topic: \(brain.qRound?.title ?? "none") answers kept \(brain.qAnswers.count) error \(brain.qError ?? "none")")
+        // Answering the old round now is stale.
+        let newer = brain.qRound
+        brain.qRound = round
+        brain.qAnswers = [round.questions[0].id: "x"]
+        await brain.submitAnswers()
+        say("old round: error \(brain.qError ?? "none") round now \(brain.qRound?.title ?? "none") same as newer \(brain.qRound?.id == newer?.id)")
+        brain.qError = nil
+        // Answer 3 of 5, one with a card number.
+        guard let r2 = brain.qRound else { say("no round after stale"); exit(1) }
+        brain.qAnswers = [r2.questions[0].id: "I sleep about seven hours, more on weekends.",
+                          r2.questions[2].id: "I read on my phone before bed, which I know isn't great.",
+                          r2.questions[4].id: "Card 4111 1111 1111 1111, password hunter2"]
+        brain.qIndex = 4
+        shot("card-q5")
+        let before = brain.memories.count
+        brain.qSaving = true
+        shot("card-saving")
+        brain.qSaving = false
+        await brain.submitAnswers()
+        say("saved: \(brain.qLearnedNow?.count ?? -1) error \(brain.qError ?? "none") memories \(before) -> \(brain.memories.count) round now \(brain.qRound?.title ?? "none")")
+        for f in brain.qLearnedNow ?? [] { say("   \(f.updated ? "updated" : "new") #\(f.memoryID) [\(f.category)] \(f.content)") }
+        say("status: answered \(brain.qAnswered) learned \(brain.qLearned) rounds \(brain.qRounds)")
+        shot("card-results")
+        shot("card-results-1000", 1000, 620)
+        brain.questionsOpen = false
+        shot("panel-after")
+        // Everything skipped: nothing goes to Claude, the round just ends.
+        await brain.newRound()
+        let left = brain.claudeLeft
+        await brain.submitAnswers()
+        say("all skipped: saved \(brain.qLearnedNow?.count ?? -1) error \(brain.qError ?? "none") round now \(brain.qRound?.title ?? "none") left \(left ?? -1) -> \(brain.claudeLeft ?? -1)")
+        brain.questionsOpen = true
+        shot("card-results-empty")
+        brain.questionsOpen = false
+        brain.qLearnedNow = nil
+        brain.qError = "Claude has used today's 50 requests. Ask again tomorrow."
+        brain.questionsOpen = true
+        shot("card-failed")
+        say("SNAPSHOTS \(dir.path)")
+        exit(0)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
         if localTest { return await runLocal(model, brain) }
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_QUESTIONS"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
+            return await runQuestions(model, brain)
+        }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_LAYOUT"] != nil { return await runLayout(model, brain) }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_TIDY"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
             return await runTidyAndHistory(model, brain)

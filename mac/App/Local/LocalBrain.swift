@@ -1,6 +1,6 @@
 // "This Mac" mode: the app is the Brain's server. It answers the same requests the dashboard website
 // does: memories, search and to-dos go straight to the connector on Supabase (with the dashboard's own
-// key, from the Keychain), Ask, Tidy and Suggest Tasks go to Claude, and the widget data is built here.
+// key, from the Keychain), Ask, Tidy, Suggest Tasks and Questions go to Claude, and the widget data is built here.
 // The 3D map is the website's own page, served from inside the app.
 import Foundation
 import WebKit
@@ -29,6 +29,8 @@ final class LocalBrain: Sendable {
                              "claude": ["on": c.on, "left": max(0, c.left), "demo": false]])
         case ("GET", "api/widget"):
             return try json(try await widget())
+        case ("GET", "api/questions"):
+            return try json(LocalQuestions.shared.status())
         case ("POST", "api/tasks/suggest"):
             let memories = try await memoriesList()
             let open = try await fetchJSON("GET", "api/tasks?show=open")["tasks"] as? [[String: Any]] ?? []
@@ -46,6 +48,9 @@ final class LocalBrain: Sendable {
 
     /// Ask and Tidy, as the same server-sent events the website sends.
     func stream(_ path: String, body: [String: Any], onEvent: @escaping @Sendable ([String: Any]) async -> Void) async throws {
+        if path == "api/questions/new" || path == "api/questions/answer" {
+            return await questions(new: path.hasSuffix("new"), body: body, onEvent: onEvent)
+        }
         let memories: [[String: Any]]
         do { memories = try await memoriesList() } catch { await onEvent(["t": "error", "code": "unreachable"]); return }
         let engine = ClaudeEngine.shared
@@ -67,6 +72,74 @@ final class LocalBrain: Sendable {
             await onEvent(["t": "done"])
         } catch let f as ClaudeFailure {
             await onEvent(["t": "error", "code": f.code])
+        }
+    }
+
+    /// Questions, the same steps as serve.py's /api/questions routes. The answers are sent to Claude and
+    /// what it learns is saved to the Brain; the answers themselves are never kept.
+    private func questions(new: Bool, body: [String: Any], onEvent: @escaping @Sendable ([String: Any]) async -> Void) async {
+        let store = LocalQuestions.shared
+        let engine = ClaudeEngine.shared
+        func fail(_ code: String) async { await onEvent(["t": "error", "code": code]) }
+        var round: LocalQuestions.Round?
+        var pairs: [(q: String, a: String)] = []
+        if new {
+            guard body["skip"] == nil || body["skip"] is Bool else { return await fail("invalid") }
+        } else {
+            guard let r = store.current(body["round"] as? String ?? "") else { return await fail("stale") }
+            guard let answers = body["answers"] as? [[String: Any]], answers.count <= 10 else { return await fail("invalid") }
+            let texts = Dictionary(r.questions.map { ($0.id, $0.text) }, uniquingKeysWith: { a, _ in a })
+            for a in answers {
+                guard let id = a["id"] as? Int, let text = a["answer"] as? String else { return await fail("invalid") }
+                let answer = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1000))
+                if let q = texts[id], !answer.isEmpty { pairs.append((q, answer)) }
+            }
+            round = r
+            if pairs.isEmpty {     // everything skipped: no Claude request needed
+                store.finish(answered: 0, learned: 0)
+                await onEvent(["t": "start", "left": max(0, engine.left)])
+                await onEvent(["t": "result", "saved": [Any](), "status": store.status()])
+                await onEvent(["t": "done"])
+                return
+            }
+        }
+        guard engine.on else { return await fail("claude_off") }
+        guard store.claim() else { return await fail("busy") }
+        defer { store.release() }
+        let memories: [[String: Any]]
+        do { memories = try await memoriesList() } catch { return await fail("unreachable") }
+        do {
+            await onEvent(["t": "start", "left": max(0, engine.left - 1)])
+            if new {
+                let ctx = store.context(skip: body["skip"] as? Bool ?? false)
+                let found = try await engine.questions(memories: memories, asked: ctx.asked, recent: ctx.recent, skipped: ctx.skipped)
+                let started = store.startRound(found)
+                var status = store.status()
+                status["busy"] = false
+                await onEvent(["t": "result", "round": LocalQuestions.dict(started), "status": status])
+            } else if let round {
+                let changes = try await engine.learn(memories: memories, topic: round.topic, pairs: pairs)
+                var saved: [[String: Any]] = []
+                for c in changes {
+                    let payload = try? json(["content": c["content"] ?? "", "category": c["category"] ?? ""])
+                    if c["kind"] as? String == "add" {
+                        guard let d = try? await forward("POST", "api/memories", payload) else { continue }
+                        let id = (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["id"] as? Int ?? 0
+                        saved.append(c.merging(["kind": "new", "id": id]) { _, b in b })
+                    } else if let id = c["id"] as? Int, (try? await forward("PATCH", "api/memories/\(id)", payload)) != nil {
+                        saved.append(c.merging(["kind": "updated"]) { _, b in b })
+                    }
+                }
+                store.finish(answered: pairs.count, learned: saved.count)
+                var status = store.status()
+                status["busy"] = false
+                await onEvent(["t": "result", "saved": saved, "status": status])
+            }
+            await onEvent(["t": "done"])
+        } catch let f as ClaudeFailure {
+            await fail(f.code)
+        } catch {
+            await fail("failed")
         }
     }
 

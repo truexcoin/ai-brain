@@ -559,6 +559,7 @@ limiter = Limiter()
 ai = None          # claude.Claude, or claude.FakeClaude in demo mode
 app_tokens = None  # AppTokens
 auto_tidy = None  # AutoTidy, or None on the public demo
+questions = None  # Questions, or None on the public demo
 usage: claude.Usage
 
 
@@ -593,6 +594,104 @@ def brain_send(method: str, path: str, body: dict | None = None) -> int:
         return e.code
     except Exception:  # noqa: BLE001
         return 0
+
+
+class Questions:
+    """The Questions tab: Claude asks 5 questions on one area of the user's life, and the answers go
+    straight into the Brain as new or improved memories. The current round is kept here so the
+    website and the Mac app share it. Only question texts and topics are kept, never the answers.
+    """
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self.busy = False
+        self.state = {"round": None, "asked": [], "topics": [], "skipped": [], "answered": 0, "learned": 0, "rounds": 0}
+        if path and path.exists():
+            try:
+                saved = json.loads(path.read_text())
+                if isinstance(saved, dict):
+                    self.state.update({k: v for k, v in saved.items() if k in self.state})
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _save(self) -> None:
+        if not self.path:
+            return
+        tmp = self.path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.state, f)
+        tmp.replace(self.path)
+
+    def status(self) -> dict:
+        with self.lock:
+            st = self.state
+            return {"round": st["round"], "answered": st["answered"], "learned": st["learned"], "rounds": st["rounds"],
+                    "busy": self.busy}
+
+    def claim(self) -> bool:
+        with self.lock:
+            if self.busy:
+                return False
+            self.busy = True
+            return True
+
+    def release(self) -> None:
+        with self.lock:
+            self.busy = False
+
+    def context(self, skip: bool) -> tuple[list[str], list[str], list[str]]:
+        with self.lock:
+            st = self.state
+            if skip and st["round"]:
+                st["skipped"] = (st["skipped"] + [st["round"]["topic"]])[-12:]
+            return list(st["asked"]), [t["topic"] for t in st["topics"]], list(st["skipped"])
+
+    def start_round(self, found: dict) -> dict:
+        with self.lock:
+            st = self.state
+            rnd = {"id": secrets.token_urlsafe(9), **found}
+            st["round"] = rnd
+            st["rounds"] += 1
+            st["asked"] = (st["asked"] + [q["text"] for q in found["questions"]])[-200:]
+            st["topics"] = (st["topics"] + [{"topic": found["topic"], "at": int(time.time())}])[-50:]
+            self._save()
+            return rnd
+
+    def current(self, round_id: str) -> dict | None:
+        with self.lock:
+            rnd = self.state["round"]
+            return rnd if rnd and rnd["id"] == round_id else None
+
+    def finish(self, answered: int, learned: int) -> None:
+        with self.lock:
+            st = self.state
+            st["round"] = None
+            st["answered"] += answered
+            st["learned"] += learned
+            self._save()
+
+
+def brain_create(content: str, category: str) -> int | None:
+    """Saves one new memory; returns its id (0 if the Brain didn't say), or None if it wasn't saved."""
+    body = {"content": content, "category": category}
+    if demo is not None:
+        code, out = demo.create(body)
+        return int(out.get("id", 0)) if code in (200, 201) else None
+    req = urllib.request.Request(BASE + "/api/memories", data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            if r.status not in (200, 201):
+                return None
+            try:
+                mid = json.loads(r.read() or b"{}").get("id", 0)
+            except (json.JSONDecodeError, AttributeError):
+                mid = 0
+            return mid if isinstance(mid, int) else 0
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class AutoTidy:
@@ -1028,6 +1127,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._claude(parsed.path, body)
         if parsed.path.startswith("/api/tidy/auto"):
             return self._auto_tidy(parsed.path, body)
+        if parsed.path.startswith("/api/questions"):
+            return self._questions(parsed.path, body)
         if demo is not None:
             return self._demo(parsed, body)
         if not parsed.path.startswith(("/api/memories", "/api/search", "/api/tasks")):
@@ -1085,6 +1186,103 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _memories(self) -> list[dict] | None:
         return brain_memories()
+
+    def _questions(self, path: str, body: bytes) -> None:
+        if questions is None:
+            return self._send_json(404, {"error": "not found"})
+        if path == "/api/questions" and self.command == "GET":
+            return self._send_json(200, questions.status())
+        if self.command != "POST" or path not in ("/api/questions/new", "/api/questions/answer"):
+            return self._send_json(404, {"error": "not found"})
+        if not (ai and ai.on):
+            return self._send_json(503, {"error": "claude_off"})
+        try:
+            payload = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            payload = None
+        if not isinstance(payload, dict):
+            return self._send_json(400, {"error": "invalid"})
+
+        pairs: list[dict] = []
+        rnd = None
+        if path == "/api/questions/answer":
+            answers = payload.get("answers")
+            rnd = questions.current(str(payload.get("round", "")))
+            if rnd is None:
+                return self._send_json(409, {"error": "stale"})
+            if not isinstance(answers, list) or len(answers) > 10:
+                return self._send_json(400, {"error": "invalid"})
+            texts = {q["id"]: q["text"] for q in rnd["questions"]}
+            for a in answers:
+                if not (isinstance(a, dict) and isinstance(a.get("id"), int) and isinstance(a.get("answer"), str)):
+                    return self._send_json(400, {"error": "invalid"})
+                text = a["answer"].strip()[:1000]
+                if a["id"] in texts and text:
+                    pairs.append({"q": texts[a["id"]], "a": text})
+            if not pairs:   # everything skipped: no Claude request needed
+                questions.finish(0, 0)
+                return self._stream(iter([{"t": "result", "saved": [], "status": questions.status()}]), left=usage.left())
+        elif not isinstance(payload.get("skip", False), bool):
+            return self._send_json(400, {"error": "invalid"})
+
+        if not questions.claim():
+            return self._send_json(409, {"error": "busy"})
+        if not claude.SLOTS.acquire(blocking=False):
+            questions.release()
+            return self._send_json(429, {"error": "busy"})
+        try:
+            memories = self._memories()
+            if memories is None:
+                return self._send_json(502, {"error": "unreachable"})
+            if not usage.take():
+                return self._send_json(429, {"error": "daily_limit"})
+            if path == "/api/questions/new":
+                asked, recent, skipped = questions.context(bool(payload.get("skip")))
+                def make_round() -> dict:
+                    found = ai.questions(memories, asked, recent, skipped)
+                    return {"t": "result", "round": questions.start_round(found), "status": {**questions.status(), "busy": False}}
+                return self._stream(self._in_thread(make_round), left=usage.left())
+
+            def learn() -> dict:
+                changes = ai.learn(memories, rnd["topic"], pairs)
+                saved = []
+                for c in changes:
+                    if c["kind"] == "add":
+                        mid = brain_create(c["content"], c["category"])
+                        if mid is not None:
+                            saved.append({**c, "kind": "new", "id": mid})
+                    else:
+                        code = brain_send("PATCH", f"/api/memories/{c['id']}", {"content": c["content"], "category": c["category"]})
+                        if code in (200, 204):
+                            saved.append({**c, "kind": "updated"})
+                questions.finish(len(pairs), len(saved))
+                sys.stderr.write(f"questions: {len(pairs)} answers, {len(saved)} saved\n")
+                return {"t": "result", "saved": saved, "status": {**questions.status(), "busy": False}}
+            return self._stream(self._in_thread(learn), left=usage.left())
+        finally:
+            claude.SLOTS.release()
+            questions.release()
+
+    @staticmethod
+    def _in_thread(fn):
+        """Runs fn in a thread and sends a tick every few seconds, so the tunnel keeps the line open."""
+        box: dict = {}
+        def run() -> None:
+            try:
+                box["result"] = fn()
+            except claude.ClaudeError as e:
+                box["error"] = e
+            except Exception:  # noqa: BLE001
+                box["error"] = claude.ClaudeError("failed")
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        while th.is_alive():
+            th.join(5)
+            if th.is_alive():
+                yield {"t": "tick"}
+        if "error" in box:
+            raise box["error"]
+        yield box["result"]
 
     def _claude(self, path: str, body: bytes) -> None:
         if not (ai and ai.on):
@@ -1259,7 +1457,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
-    global demo, BASE, sessions, ai, usage, app_tokens, auto_tidy
+    global demo, BASE, sessions, ai, usage, app_tokens, auto_tidy, questions
     if "--new-key" in sys.argv:
         # A connector key: printed once here, stored in the Brain only as its SHA-256.
         label = " ".join(a for a in sys.argv[1:] if not a.startswith("--"))[:60] or "connector"
@@ -1293,6 +1491,7 @@ def main() -> None:
     usage = claude.Usage(STATE_DIR / "claude-usage.json" if PUBLIC_HOST else None, claude.DAILY_LIMIT)
     # Auto Tidy changes the real Brain, so the public demo (a copy per visitor) doesn't have it.
     auto_tidy = None if (DEMO and PUBLIC_HOST) else AutoTidy(STATE_DIR / "auto-tidy.json" if PUBLIC_HOST else None)
+    questions = None if (DEMO and PUBLIC_HOST) else Questions(STATE_DIR / "questions.json" if PUBLIC_HOST else None)
     if auto_tidy is not None:
         threading.Thread(target=auto_tidy.loop, daemon=True).start()
 

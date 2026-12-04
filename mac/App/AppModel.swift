@@ -92,6 +92,7 @@ final class AppModel {
         }
         await MapBridge.forgetCookies()
         ChatHistory.erase()     // the chats quote memories from this Brain
+        LocalQuestions.erase()  // the questions this Mac asked about you
         Keychain.token = nil
         Shared.widgetToken = nil
         Shared.snapshot = nil

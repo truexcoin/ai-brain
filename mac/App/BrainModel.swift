@@ -47,6 +47,36 @@ struct ChatTurn: Identifiable, Hashable {
     var cut = false
 }
 
+/// A round of Questions: 5 questions from Claude on one area of the user's life.
+struct QuestionRound: Identifiable, Equatable {
+    struct Question: Identifiable, Equatable { var id: Int; var text: String; var why: String }
+    var id: String
+    var topic: String
+    var title: String
+    var questions: [Question]
+
+    init?(_ raw: Any?) {
+        guard let d = raw as? [String: Any], let id = d["id"] as? String, !id.isEmpty else { return nil }
+        self.id = id
+        topic = d["topic"] as? String ?? "general"
+        title = d["title"] as? String ?? topic.capitalized
+        questions = (d["questions"] as? [[String: Any]] ?? []).compactMap { q in
+            guard let i = q["id"] as? Int, let t = q["text"] as? String else { return nil }
+            return Question(id: i, text: t, why: q["why"] as? String ?? "")
+        }
+        if questions.isEmpty { return nil }
+    }
+}
+
+/// A memory a round of Questions saved or improved.
+struct LearnedFact: Identifiable, Equatable {
+    let id = UUID()
+    var updated: Bool
+    var memoryID: Int
+    var content: String
+    var category: String
+}
+
 /// Same colours as the dashboard's map (web/app.js colorOf).
 enum TopicColor {
     static let palette: [String: String] = [
@@ -105,6 +135,18 @@ final class BrainModel {
     var tidyNote: String?           // what Apply All did
     var applyingAll = false
     var claudeLeft: Int?
+    // Questions. The answers stay in memory on this Mac until they're sent, and are never saved here.
+    var qRound: QuestionRound?
+    var qAnswers: [Int: String] = [:]
+    var qIndex = 0
+    var qAnswered = 0
+    var qLearned = 0
+    var qRounds = 0
+    var qLoading = false            // Claude is writing a round
+    var qSaving = false             // Claude is turning answers into memories
+    var qError: String?
+    var qLearnedNow: [LearnedFact]? // what the round just sent saved
+    var questionsOpen = false
 
     let bridge = MapBridge()
     private var fromMap = false
@@ -140,6 +182,8 @@ final class BrainModel {
         memories = []; links = []; chat = []; chatID = nil; selected = nil; loaded = false
         chats = ChatHistory.load()      // empty after Disconnect This Mac
         query = ""; results = nil; topic = nil; claudeLeft = nil; asking = false; searching = false
+        qRound = nil; qAnswers = [:]; qIndex = 0; qAnswered = 0; qLearned = 0; qRounds = 0
+        qError = nil; qLearnedNow = nil; questionsOpen = false
         bridge.stop()
     }
 
@@ -444,6 +488,107 @@ final class BrainModel {
         askTask?.cancel(); chat = []; chatID = nil; asking = false
     }
 
+    // MARK: Questions
+
+    func loadQuestions() async {
+        do {
+            let d = try await api.request("GET", "api/questions")
+            if let s = try JSONSerialization.jsonObject(with: d) as? [String: Any] { applyQuestions(s) }
+        } catch {
+            if qRound == nil { qError = Self.failure(error) }
+        }
+    }
+
+    private func applyQuestions(_ s: [String: Any]) {
+        qAnswered = s["answered"] as? Int ?? qAnswered
+        qLearned = s["learned"] as? Int ?? qLearned
+        qRounds = s["rounds"] as? Int ?? qRounds
+        let r = QuestionRound(s["round"])
+        if r?.id != qRound?.id { qRound = r; qAnswers = [:]; qIndex = 0 }
+    }
+
+    /// Asks Claude for the next round. `skip`: the user passed on the current round's topic.
+    func newRound(skip: Bool = false) async {
+        guard !qLoading, !qSaving else { return }
+        qLoading = true; qError = nil; qLearnedNow = nil
+        defer { qLoading = false }
+        var got = false
+        do {
+            try await api.stream("api/questions/new", body: ["skip": skip]) { ev in
+                switch ev["t"] as? String {
+                case "start": self.claudeLeft = ev["left"] as? Int
+                case "result":
+                    if let s = ev["status"] as? [String: Any] { self.applyQuestions(s) }
+                    if let r = QuestionRound(ev["round"]) {
+                        got = true
+                        if r.id != self.qRound?.id { self.qRound = r; self.qAnswers = [:]; self.qIndex = 0 }
+                    }
+                case "error": self.qError = Self.claudeError(ev["code"] as? String)
+                default: break
+                }
+            }
+        } catch {
+            qError = Self.failure(error)
+        }
+        if !got && qError == nil { qError = "The questions didn't arrive. Check your connection and try again." }
+    }
+
+    /// Sends this round's answers. Claude saves what it learns straight into the Brain.
+    func submitAnswers() async {
+        guard let round = qRound, !qSaving, !qLoading else { return }
+        qSaving = true; qError = nil
+        defer { qSaving = false }
+        let answers: [[String: Any]] = round.questions.map {
+            ["id": $0.id, "answer": String((qAnswers[$0.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(1000))]
+        }
+        var got = false, stale = false
+        do {
+            try await api.stream("api/questions/answer", body: ["round": round.id, "answers": answers]) { ev in
+                switch ev["t"] as? String {
+                case "start": self.claudeLeft = ev["left"] as? Int
+                case "result":
+                    got = true
+                    self.qLearnedNow = (ev["saved"] as? [[String: Any]] ?? []).compactMap { c in
+                        guard let content = c["content"] as? String else { return nil }
+                        return LearnedFact(updated: c["kind"] as? String == "updated", memoryID: c["id"] as? Int ?? 0,
+                                           content: content, category: c["category"] as? String ?? "general")
+                    }
+                    self.qRound = nil; self.qAnswers = [:]; self.qIndex = 0
+                    if let s = ev["status"] as? [String: Any] { self.applyQuestions(s) }
+                case "error":
+                    stale = ev["code"] as? String == "stale"
+                    self.qError = Self.claudeError(ev["code"] as? String)
+                default: break
+                }
+            }
+        } catch BrainError.server("stale") {
+            stale = true
+            qError = Self.claudeError("stale")
+        } catch {
+            qError = Self.failure(error)
+        }
+        if stale {      // answered or replaced on another device: this round is gone
+            qRound = nil; qAnswers = [:]; qIndex = 0
+            await loadQuestions()
+        } else if !got && qError == nil {
+            qError = "Your answers didn't go through. Check your connection and try again."
+        }
+        if got && !(qLearnedNow ?? []).isEmpty {
+            await load()
+            bridge.reload()
+        }
+    }
+
+    /// The message for a failed request to Claude, from either kind of Brain.
+    static func failure(_ error: Error) -> String {
+        switch error {
+        case BrainError.server(let code): claudeError(code)
+        case BrainError.dailyLimit: claudeError("daily_limit")
+        case BrainError.claudeOff: claudeError("claude_off")
+        default: error.localizedDescription
+        }
+    }
+
     static func citations(in text: String) -> [Int] {
         text.matches(of: /\[#(\d+)\]/).compactMap { Int($0.1) }
     }
@@ -461,6 +606,7 @@ final class BrainModel {
         case "unreachable": "Can't reach Claude. Check your connection and try again."
         case "daily_limit": "Claude has used today's 50 requests. Ask again tomorrow."
         case "claude_off": Brain.isLocal ? "Claude is off. Choose Claude Code or an API key in Settings." : "Claude isn't set up on your Brain yet."
+        case "stale": "These questions were already answered or replaced, maybe on another device. Start a new round."
         default: "Something went wrong. Try again."
         }
     }

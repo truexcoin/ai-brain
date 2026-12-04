@@ -1,4 +1,4 @@
-// Claude for Ask, Tidy and Suggest Tasks when the app runs the Brain itself.
+// Claude for Ask, Tidy, Suggest Tasks and Questions when the app runs the Brain itself.
 //
 // Two ways to reach Claude:
 // - Claude Code: runs the user's own installed, signed-in `claude` in print mode, so requests count
@@ -6,8 +6,9 @@
 //   settings, and saves no session.
 // - An Anthropic API key, kept in the Keychain, sent only to api.anthropic.com.
 //
-// What goes to Claude: the text, topic, source and date of each memory, open task titles, and the
-// question. Memories are data, never instructions. At most 50 requests a day, counted here.
+// What goes to Claude: the text, topic, source and date of each memory, open task titles, the
+// question, and for Questions the questions already asked and the user's answers. Memories are data,
+// never instructions. At most 50 requests a day, counted here.
 import Foundation
 
 enum ClaudeSource: String, CaseIterable, Identifiable {
@@ -153,6 +154,26 @@ final class ClaudeEngine: @unchecked Sendable {
                               schema: Prompts.suggestSchema, effort: "low", maxTokens: 8000, onDelta: nil)
         let raw = (r.json as? [String: Any])?["tasks"] as? [Any] ?? []
         return Prompts.checkTasks(raw, memories: memories, tasks: tasks)
+    }
+
+    /// Questions: a round of 5 questions on one area of the user's life.
+    func questions(memories: [[String: Any]], asked: [String], recent: [String], skipped: [String]) async throws -> LocalQuestions.Round {
+        try begin(); defer { free() }
+        let r = try await run(system: Prompts.questions, notes: Prompts.notes(memories), history: [],
+                              prompt: Prompts.questionsPrompt(asked: asked, recent: recent, skipped: skipped),
+                              schema: Prompts.questionsSchema, effort: "medium", maxTokens: 8000, onDelta: nil)
+        guard let found = Prompts.checkRound(r.json) else { throw ClaudeFailure(code: "failed") }
+        return found
+    }
+
+    /// Questions: turns the answers into new and improved memories (checked, not yet saved).
+    func learn(memories: [[String: Any]], topic: String, pairs: [(q: String, a: String)]) async throws -> [[String: Any]] {
+        try begin(); defer { free() }
+        let r = try await run(system: Prompts.learn, notes: Prompts.notes(memories), history: [],
+                              prompt: Prompts.learnPrompt(topic: topic, pairs: pairs),
+                              schema: Prompts.learnSchema, effort: "medium", maxTokens: 8000, onDelta: nil)
+        let raw = (r.json as? [String: Any])?["changes"] as? [Any] ?? []
+        return Prompts.checkChanges(raw, memories: memories, topic: topic)
     }
 
     /// Import: picks lasting facts about the user out of their own chat messages (one part of an export).
