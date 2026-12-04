@@ -95,6 +95,39 @@ struct MirrorReading: Equatable {
     }
 }
 
+/// The portrait at the top of the You pane: Claude's plain summary of the whole Brain.
+struct Portrait: Equatable {
+    struct Part: Identifiable, Equatable {
+        var id: String { title }
+        var title: String           // "who", "now" or "changed"
+        var text: String
+        var ids: [Int]
+        var heading: String {
+            switch title {
+            case "who": "Who you are"
+            case "now": "What you're working on"
+            default: "What's changed lately"
+            }
+        }
+    }
+    var headline: String
+    var parts: [Part]
+    var fingerprint: String
+    var when: Date?
+
+    init?(_ raw: Any?) {
+        guard let d = raw as? [String: Any], let h = d["headline"] as? String, !h.isEmpty else { return nil }
+        headline = h
+        fingerprint = d["fingerprint"] as? String ?? ""
+        when = (d["when"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+        parts = (d["parts"] as? [[String: Any]] ?? []).compactMap { p in
+            guard let t = p["title"] as? String, let x = p["text"] as? String else { return nil }
+            return Part(title: t, text: x, ids: p["ids"] as? [Int] ?? [])
+        }
+        if parts.isEmpty { return nil }
+    }
+}
+
 /// A memory a round of Questions saved or improved.
 struct LearnedFact: Identifiable, Equatable {
     let id = UUID()
@@ -189,6 +222,12 @@ final class BrainModel {
     var mJudging = false            // That's Me or Not Me is on its way
     var mError: String?
     var mirrorOpen = false
+    // You: the portrait and what Questions has covered
+    var portrait: Portrait?
+    var portraitLoading = false
+    var portraitError: String?
+    private var portraitTried = false   // the automatic portrait runs at most once per session
+    var qTopics: [String] = []
 
     let bridge = MapBridge()
     private var fromMap = false
@@ -227,6 +266,7 @@ final class BrainModel {
         qRound = nil; qAnswers = [:]; qIndex = 0; qAnswered = 0; qLearned = 0; qRounds = 0
         qError = nil; qLearnedNow = nil; questionsOpen = false
         mReading = nil; mIndex = 0; mDone = false; mReadings = 0; mKept = 0; mRejected = 0; mError = nil; mirrorOpen = false
+        portrait = nil; portraitLoading = false; portraitError = nil; portraitTried = false; qTopics = []
         bridge.stop()
     }
 
@@ -669,6 +709,7 @@ final class BrainModel {
             let d = try await api.request("GET", "api/questions")
             if let s = try JSONSerialization.jsonObject(with: d) as? [String: Any] { applyQuestions(s) }
         } catch {
+            if Task.isCancelled { return }   // the pane went away mid-load: not a failure
             if qRound == nil { qError = Self.failure(error) }
         }
     }
@@ -677,6 +718,7 @@ final class BrainModel {
         qAnswered = s["answered"] as? Int ?? qAnswered
         qLearned = s["learned"] as? Int ?? qLearned
         qRounds = s["rounds"] as? Int ?? qRounds
+        qTopics = s["topics"] as? [String] ?? qTopics
         let r = QuestionRound(s["round"])
         if r?.id != qRound?.id { qRound = r; qAnswers = [:]; qIndex = 0 }
     }
@@ -760,17 +802,66 @@ final class BrainModel {
             let d = try await api.request("GET", "api/mirror")
             if let s = try JSONSerialization.jsonObject(with: d) as? [String: Any] { applyMirror(s) }
         } catch {
+            if Task.isCancelled { return }   // the pane went away mid-load: not a failure
             if mReading == nil { mError = Self.failure(error) }
         }
     }
 
     private func applyMirror(_ s: [String: Any]) {
+        if let p = Portrait(s["portrait"]) { portrait = p }
         mReadings = s["readings"] as? Int ?? mReadings
         mKept = s["kept"] as? Int ?? mKept
         mRejected = s["rejected"] as? Int ?? mRejected
         let r = MirrorReading(s["reading"])
         if r?.id != mReading?.id { mReading = r; mIndex = r?.insights.firstIndex { $0.status.isEmpty } ?? 0; mDone = false }
         else if let r { mReading = r }
+    }
+
+    /// What the portrait would be written from now: the same fingerprint the server and LocalMirror keep.
+    var brainFingerprint: String {
+        let newest = memories.map { ($0.updated_at?.isEmpty == false ? $0.updated_at : $0.created_at) ?? "" }.max() ?? ""
+        return "\(memories.count)|\(newest)"
+    }
+
+    /// No portrait yet, or the Brain changed since it was written and it's at least 12 hours old.
+    var portraitDue: Bool {
+        guard let p = portrait else { return true }
+        let old = p.when.map { Date.now.timeIntervalSince($0) >= 12 * 3600 } ?? true
+        return p.fingerprint != brainFingerprint && old
+    }
+
+    /// Writes a portrait by itself when one is due, once per session, and never when fewer than 10 of
+    /// today's Claude requests are left.
+    func maybePortrait() async {
+        guard !portraitTried, !portraitLoading, loaded, portraitDue else { return }
+        if Brain.isLocal, !ClaudeEngine.shared.on { return }
+        let left = claudeLeft ?? (Brain.isLocal ? ClaudeEngine.shared.left : nil)
+        if let left, left < 10 { return }
+        portraitTried = true
+        // Its own task, so leaving the pane doesn't cancel a portrait halfway (and waste the request).
+        let t = Task { await writePortrait() }
+        await t.value
+    }
+
+    /// Claude writes the portrait at the top of the You pane. 1 Claude request.
+    func writePortrait() async {
+        guard !portraitLoading else { return }
+        portraitLoading = true; portraitError = nil
+        defer { portraitLoading = false }
+        var got = false
+        do {
+            try await api.stream("api/mirror/portrait", body: [:]) { ev in
+                switch ev["t"] as? String {
+                case "start": self.claudeLeft = ev["left"] as? Int
+                case "result": if let p = Portrait(ev["portrait"]) { got = true; self.portrait = p }
+                case "error": self.portraitError = Self.claudeError(ev["code"] as? String)
+                default: break
+                }
+            }
+        } catch {
+            portraitError = Self.failure(error)
+        }
+        if !got && portraitError == nil { portraitError = "The portrait didn't arrive. Check your connection and try again." }
     }
 
     /// Opens the last reading at the first insight not yet answered.
@@ -863,6 +954,8 @@ final class BrainModel {
         case "daily_limit": "Claude has used today's 50 requests. Ask again tomorrow."
         case "claude_off": Brain.isLocal ? "Claude is off. Choose Claude Code or an API key in Settings." : "Claude isn't set up on your Brain yet."
         case "stale": "These questions were already answered or replaced, maybe on another device. Start a new round."
+        case "save_failed": "Couldn't save this to your Brain. Check your connection and try again."
+        case "connector_refused": "Your Brain didn't accept this Mac's key. Check Settings."
         default: "Something went wrong. Try again."
         }
     }

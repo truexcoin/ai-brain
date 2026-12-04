@@ -406,7 +406,11 @@ enum Snapshot {
         await model.refresh()
         model.pane = .mirror
         await brain.loadMirror()
-        say("status: reading \(brain.mReading?.id ?? "none") readings \(brain.mReadings)")
+        say("status: reading \(brain.mReading?.id ?? "none") readings \(brain.mReadings) portrait \(brain.portrait == nil ? "none" : "kept") due \(brain.portraitDue)")
+        await brain.maybePortrait()
+        say("portrait: \(brain.portrait?.headline ?? "none") parts \(brain.portrait?.parts.map(\.title) ?? []) error \(brain.portraitError ?? "none") due now \(brain.portraitDue)")
+        await brain.loadQuestions()
+        shot("you")
         brain.mirrorOpen = true
         await brain.newReading()
         say("reading: \(brain.mReading?.insights.count ?? 0) insights error \(brain.mError ?? "none") first \(brain.mReading?.insights.first?.headline ?? "-")")
@@ -441,7 +445,32 @@ enum Snapshot {
         exit(0)
     }
 
+    /// BRAIN_TEST_MIRROR=1 with BRAIN_TEST_CONNECTOR=http://127.0.0.1:<port>/<key>/mcp (a stand-in connector) and
+    /// BRAIN_TEST_MIRROR_FILE holding a reading: That's Me and Not Me the way a public copy of the app does them.
+    static func runMirrorLocal(_ model: AppModel, _ brain: BrainModel) async {
+        func say(_ s: String) { print("MLOCAL \(s)"); fflush(stdout) }
+        await brain.load()
+        say("memories \(brain.memories.count) error \(brain.error ?? "none")")
+        await brain.loadMirror()
+        say("reading \(brain.mReading?.id ?? "none") insights \(brain.mReading?.insights.count ?? 0)")
+        say("fingerprint \(brain.brainFingerprint) vs local \(Prompts.fingerprint(brain.memories.map { ["updated_at": $0.updated_at as Any, "created_at": $0.created_at as Any] }))")
+        await brain.maybePortrait()
+        say("portrait: \(brain.portrait?.headline ?? "none") parts \(brain.portrait?.parts.map { "\($0.title)\($0.ids)" } ?? []) error \(brain.portraitError ?? "none") due now \(brain.portraitDue)")
+        await brain.maybePortrait()
+        say("again: due \(brain.portraitDue) (a second automatic portrait would need the Brain to change and 12 hours)")
+        brain.openReading()
+        let n = brain.mReading?.insights.count ?? 0
+        for i in 0..<n {
+            await brain.judge(i, keep: i < 2)
+            let it = brain.mReading?.insights[i]
+            say("insight \(i): status \(it?.status ?? "-") memoryId \(it?.memoryId ?? -1) error \(brain.mError ?? "none")")
+        }
+        say("done \(brain.mDone) kept \(brain.mKept) rejected \(brain.mRejected) memories \(brain.memories.count)")
+        exit(0)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
+        if localTest, ProcessInfo.processInfo.environment["BRAIN_TEST_MIRROR"] != nil { return await runMirrorLocal(model, brain) }
         if localTest { return await runLocal(model, brain) }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_MIRROR"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
             return await runMirror(model, brain)

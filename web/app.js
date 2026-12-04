@@ -188,6 +188,7 @@ async function load({ bornIds = [], flashId = null, quiet = false, bornDelay = 0
   renderChips()
   if (state.editing === null) renderList({ enter: first })
   if (flashId !== null) flash(flashId)
+  if (tab === 'mirror') { renderYou(); maybePortrait() }
   if (quiet && arrived.length && !bornIds.length) {
     const m = state.byId.get(arrived[0])
     toast(arrived.length === 1 ? `New memory from ${m.source}` : `${arrived.length} new memories`, {
@@ -1182,6 +1183,7 @@ function resetClaudeViews() {
   quiz.answers = null
   mirror.status = null
   mirror.idx = 0
+  you.tried = false; you.error = null
   claudeInfo = null
   showTab('memories')
 }
@@ -2309,6 +2311,9 @@ async function refreshMirror() {
   }
   if (r?.ok && r.data && typeof r.data === 'object') mirror.status = r.data
   renderMirrorPanel()
+  if (!quiz.status) await refreshQuestions().catch(() => {})
+  renderYou()
+  if (tab === 'mirror') maybePortrait()
 }
 
 function mirrorReading() {
@@ -2496,3 +2501,187 @@ function showMirrorDone() {
     return out
   }, { focus: '.btn--primary' })
 }
+
+// ---------------------------------------------------------------------------------------------
+// You: an overview of the whole Brain at the top of the Mirror tab. The portrait is Claude's short
+// summary of the user; it writes itself when the tab opens if there's none yet, or if the Brain has
+// changed and the last one is at least 12 hours old (never when fewer than 10 requests are left today).
+
+const PORTRAIT_AGE_MS = 12 * 3600 * 1000
+const PORTRAIT_MIN_LEFT = 10
+const PART_TITLES = { who: 'Who you are', now: 'What you’re working on', changed: 'What’s changed lately' }
+const you = { busy: false, error: null, tried: false }
+
+function brainFingerprint() {
+  let newest = ''
+  for (const m of state.memories) {
+    const t = String(m.updated_at || m.created_at || '')
+    if (t > newest) newest = t
+  }
+  return `${state.memories.length}|${newest}`
+}
+
+function portraitStale(p) {
+  if (!p) return true
+  const age = Date.now() - Date.parse(p.when)
+  return p.fingerprint !== brainFingerprint() && !(age < PORTRAIT_AGE_MS)
+}
+
+/** Writes a portrait by itself when it's due. Once per page view, so a failure doesn't repeat. */
+function maybePortrait() {
+  if (you.tried || you.busy || !state.loaded || !mirror.status || !claudeInfo?.on) return
+  if (!portraitStale(mirror.status.portrait)) return
+  if (!(claudeInfo.left >= PORTRAIT_MIN_LEFT)) return
+  you.tried = true
+  writePortrait()
+}
+
+async function writePortrait() {
+  if (you.busy || !claudeInfo?.on) return
+  you.busy = true
+  you.error = null
+  renderPortrait()
+  let found = null
+  const err = await streamApi('/mirror/portrait', {}, (ev) => { if (ev.t === 'result' && ev.portrait) found = ev.portrait })
+  you.busy = false
+  if (found) mirror.status = { ...(mirror.status ?? {}), portrait: found }
+  else you.error = err ?? 'failed'
+  renderPortrait()
+}
+
+function noteList(ids) {
+  const notes = (ids || []).map((id) => state.byId.get(id)).filter(Boolean)
+  if (!notes.length) return null
+  const ev = el('details', 'mcard__ev you__ev')
+  ev.append(el('summary', '', `Based on ${notes.length} ${notes.length === 1 ? 'note' : 'notes'}`))
+  const ul = el('ul', 'mcard__notes')
+  for (const m of notes) {
+    const li = el('li')
+    const b = el('button', 'mcard__note', m.content)
+    b.type = 'button'
+    b.title = 'Show this memory'
+    b.addEventListener('click', () => openMemory(m.id))
+    li.append(b)
+    ul.append(li)
+  }
+  ev.append(ul)
+  return ev
+}
+
+function renderPortrait() {
+  const p = mirror.status?.portrait, on = !!claudeInfo?.on
+  const box = $('you-portrait'), head = $('you-headline'), parts = $('you-parts'), when = $('you-when'), refresh = $('you-refresh')
+  box.setAttribute('aria-busy', String(you.busy))
+  box.classList.toggle('is-writing', you.busy)
+  parts.replaceChildren()
+  if (p && Array.isArray(p.parts)) {
+    head.textContent = p.headline
+    for (const part of p.parts) {
+      const d = el('div', 'you__part')
+      d.append(el('h5', 'you__parth', PART_TITLES[part.title] ?? ''), el('p', 'you__text', part.text))
+      const ev = noteList(part.ids)
+      if (ev) d.append(ev)
+      parts.append(d)
+    }
+  } else {
+    head.textContent = you.busy ? 'Writing your portrait…'
+      : on ? 'Your portrait isn’t written yet.' : 'Turn on Claude to get a portrait of you.'
+    if (you.busy) parts.append(el('p', 'you__text you__text--dim', 'Claude is reading everything in your Brain. The rest of this page is ready below.'))
+  }
+  if (you.error && !you.busy) parts.append(el('p', 'you__error', claudeErrorText(you.error)))
+  const bits = []
+  if (p && you.busy) bits.push('Writing a new one…')
+  else if (p) bits.push(`Written ${timeAgo(p.when)}.`)
+  when.textContent = bits.join(' ')
+  refresh.hidden = !on || (you.busy && !p)
+  refresh.disabled = you.busy
+  refresh.textContent = p ? 'Refresh' : 'Write It Now'
+  refresh.title = 'Claude writes it again. 1 Claude request.'
+}
+
+const SOURCE_NAMES = { claude: 'Claude', 'claude-code': 'Claude Code', chatgpt: 'ChatGPT', dashboard: 'you', gemini: 'Gemini', perplexity: 'Perplexity', import: 'imports' }
+function listWords(items) {
+  return items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`
+}
+
+function renderYou() {
+  renderPortrait()
+  const total = state.memories.length, counts = topicCounts()
+  $('you-count').textContent = state.loaded
+    ? `${total} ${total === 1 ? 'memory' : 'memories'} in ${counts.length} ${counts.length === 1 ? 'topic' : 'topics'}.${weekLine()}`
+    : 'Loading…'
+  const bar = $('you-bar'), legend = $('you-legend')
+  bar.replaceChildren()
+  legend.replaceChildren()
+  const top = counts.slice(0, 7), rest = counts.slice(7).reduce((n, [, c]) => n + c, 0)
+  for (const [cat, n] of top) {
+    const seg = el('span', 'you__seg')
+    seg.style.flexGrow = String(n)
+    seg.style.background = colorOf(cat)
+    seg.style.color = colorOf(cat)
+    bar.append(seg)
+    const li = el('li', 'you__chip')
+    const b = el('button', 'you__chipbtn')
+    b.type = 'button'
+    b.title = `Show ${cat} memories`
+    b.style.setProperty('--c', colorOf(cat))
+    b.append(el('span', 'you__dot'), el('span', '', `${cat} ${n}`))
+    b.addEventListener('click', () => { setTopic(cat); showTab('memories') })
+    li.append(b)
+    legend.append(li)
+  }
+  if (rest) {
+    const seg = el('span', 'you__seg you__seg--rest')
+    seg.style.flexGrow = String(rest)
+    bar.append(seg)
+    legend.append(el('li', 'you__chip you__chip--plain', `${counts.length - 7} more ${counts.length - 7 === 1 ? 'topic' : 'topics'} (${rest})`))
+  }
+  bar.setAttribute('aria-label', top.map(([c, n]) => `${c} ${n}`).join(', '))
+  bar.hidden = !total
+
+  const by = new Map()
+  for (const m of state.memories) by.set(m.source, (by.get(m.source) ?? 0) + 1)
+  const src = [...by].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([s, n]) => `${SOURCE_NAMES[s] ?? s} (${n})`)
+  $('you-sources').textContent = src.length ? `Saved by ${listWords(src)}.` : ''
+
+  const q = quiz.status
+  const qt = $('you-quiz-topics')
+  qt.replaceChildren()
+  if (q && q.rounds > 0) {
+    $('you-questions').textContent = `${q.rounds} ${q.rounds === 1 ? 'round' : 'rounds'} so far. Your Brain learned ${q.learned ?? 0} ${q.learned === 1 ? 'fact' : 'facts'} from your answers.`
+    for (const t of (Array.isArray(q.topics) ? q.topics : []).slice(0, 8)) {
+      const li = el('li', 'you__chip you__chip--plain')
+      li.style.setProperty('--c', colorOf(String(t)))
+      li.append(el('span', 'you__dot'), el('span', '', String(t)))
+      qt.append(li)
+    }
+  } else {
+    $('you-questions').textContent = 'No rounds yet. Answer five questions and your Brain fills in what it doesn’t know.'
+  }
+  qt.hidden = !qt.childElementCount
+  $('you-quiz').textContent = q?.round ? 'Continue Questions' : 'Answer Questions'
+
+  const owned = state.memories.filter((m) => m.category === 'insight')
+    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, 6)
+  const ul = $('you-owned')
+  ul.replaceChildren()
+  for (const m of owned) {
+    const li = el('li')
+    const b = el('button', 'mcard__note', m.content)
+    b.type = 'button'
+    b.title = 'Show this memory'
+    b.addEventListener('click', () => openMemory(m.id))
+    li.append(b)
+    ul.append(li)
+  }
+  ul.hidden = !owned.length
+}
+
+function weekLine() {
+  const since = Date.now() - 7 * 86400000
+  const n = state.memories.filter((m) => Date.parse(m.created_at) >= since).length
+  return n ? ` ${n} added this week.` : ''
+}
+
+$('you-refresh').addEventListener('click', () => writePortrait())
+$('you-quiz').addEventListener('click', () => showTab('questions', { focus: true }))

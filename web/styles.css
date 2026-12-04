@@ -943,6 +943,59 @@ html:not(.is-3d) .ornament { position: fixed; left: calc(var(--edge) * 2 + var(-
 .mcard__state { margin: 0 auto 0 0; align-self: center; color: var(--ink-3); font-size: 13px; font-weight: 600; }
 .mcard__state.is-kept { color: var(--ok); }
 
+/* --- You: the overview at the top of the Mirror tab ---------------------------------------- */
+.you { display: grid; gap: 12px; padding: 18px var(--pad) 4px; }
+.you__portrait {
+  position: relative; padding: 18px 18px 14px; border: 1px solid var(--line-2); border-radius: var(--radius-l);
+  background:
+    radial-gradient(120% 90% at 0% 0%, rgba(94, 225, 255, 0.13), transparent 60%),
+    radial-gradient(120% 90% at 100% 100%, rgba(139, 123, 255, 0.16), transparent 60%),
+    var(--glass);
+}
+.you__kicker { margin: 0 0 6px; color: var(--accent-2); font-size: 12.5px; font-weight: 650; }
+.you__headline { margin: 0; font: 700 20px/1.25 var(--font-display); text-wrap: balance; }
+.you__portrait.is-writing .you__headline { color: var(--ink-2); animation: you-breathe 1.8s var(--ease-out) infinite alternate; }
+@keyframes you-breathe { from { opacity: 0.55; } to { opacity: 1; } }
+.you__parts { display: grid; gap: 12px; margin-top: 12px; }
+.you__part { padding-top: 12px; border-top: 1px solid var(--line); }
+.you__parth { margin: 0 0 4px; color: var(--ink-3); font-size: 12.5px; font-weight: 650; }
+.you__text { margin: 0; color: var(--ink); font-size: 14.5px; line-height: 1.5; }
+.you__text--dim { color: var(--ink-2); }
+.you__ev { margin-top: 8px; }
+.you__error { margin: 0; color: var(--danger); font-size: 13.5px; line-height: 1.45; }
+.you__meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 12px 0 0; color: var(--ink-3); font-size: 12.5px; }
+.you__refresh {
+  min-height: 32px; margin-left: auto; padding: 0 12px; border: 1px solid var(--line-2); border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer;
+}
+.you__refresh:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); }
+.you__refresh:disabled { opacity: 0.5; cursor: default; }
+.you__refresh:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.you__block { padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: rgba(255, 255, 255, 0.025); }
+.you__h { margin: 0 0 6px; font: 700 15px/1.3 var(--font-display); }
+.you__line { margin: 0; color: var(--ink-2); font-size: 13.5px; line-height: 1.5; }
+.you__line--dim { margin-top: 8px; color: var(--ink-3); font-size: 12.5px; }
+.you__line:empty { display: none; }
+.you__bar { display: flex; gap: 3px; height: 10px; margin: 12px 0 10px; overflow: hidden; border-radius: 999px; }
+.you__seg { min-width: 6px; border-radius: 999px; box-shadow: 0 0 10px -2px currentColor; }
+.you__seg--rest { background: var(--line-2); }
+.you__legend { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.you__legend[hidden] { display: none; }
+#you-quiz-topics { margin-top: 10px; }
+.you__chipbtn, .you__chip--plain {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: 999px; background: rgba(255, 255, 255, 0.04);
+  color: var(--ink-2); font: inherit; font-size: 12.5px;
+}
+.you__chipbtn { cursor: pointer; }
+.you__chipbtn:hover { border-color: var(--line-2); color: var(--ink); }
+.you__chipbtn:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.you__dot { width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--ink-3)); box-shadow: 0 0 8px var(--c, transparent); }
+.you__go { margin-top: 12px; }
+.mirror__intro { margin-top: 6px; border-top: 1px solid var(--line); }
+.you__owned { display: grid; gap: 6px; width: 100%; max-width: 330px; margin: 4px 0 0; padding: 0; list-style: none; }
+@media (prefers-reduced-motion: reduce) { .you__portrait.is-writing .you__headline { animation: none; } }
+
 /* --- Questions -------------------------------------------------------------------------------- */
 
 .quiz { overflow-y: auto; overscroll-behavior: contain; padding-bottom: 30px; }

@@ -76,8 +76,10 @@ final class LocalQuestions: @unchecked Sendable {
     func status() -> [String: Any] {
         lock.lock(); defer { lock.unlock() }
         let s = state
+        var covered: [String] = []
+        for t in s.topics.reversed() where !covered.contains(t.topic) && covered.count < 10 { covered.append(t.topic) }
         return ["round": s.round.map(Self.dict) ?? NSNull(), "answered": s.answered, "learned": s.learned,
-                "rounds": s.rounds, "busy": busy]
+                "rounds": s.rounds, "topics": covered, "busy": busy]
     }
 
     func claim() -> Bool {

@@ -178,6 +178,17 @@ final class ClaudeEngine: @unchecked Sendable {
         return found
     }
 
+    /// The portrait at the top of the You pane (checked, with the fingerprint of what it read).
+    func portrait(memories: [[String: Any]]) async throws -> LocalMirror.Portrait {
+        try begin(); defer { free() }
+        let r = try await run(system: Prompts.portrait, notes: Prompts.notes(memories), history: [],
+                              prompt: Prompts.portraitPrompt(), schema: Prompts.portraitSchema,
+                              effort: "medium", maxTokens: 6000, onDelta: nil)
+        guard var found = Prompts.checkPortrait(r.json, memories: memories) else { throw ClaudeFailure(code: "failed") }
+        found.fingerprint = Prompts.fingerprint(memories)
+        return found
+    }
+
     /// Questions: turns the answers into new and improved memories (checked, not yet saved).
     func learn(memories: [[String: Any]], topic: String, pairs: [(q: String, a: String)]) async throws -> [[String: Any]] {
         try begin(); defer { free() }

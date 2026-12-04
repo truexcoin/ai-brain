@@ -10,7 +10,14 @@ final class LocalBrain: Sendable {
 
     /// The connector address up to the key, without /mcp.
     var base: URL? {
-        guard let s = Keychain.get("connector-dashboard"), s.hasPrefix("https://"), s.hasSuffix("/mcp") else { return nil }
+        guard let s = Keychain.get("connector-dashboard"), s.hasSuffix("/mcp") else { return nil }
+        #if DEBUG
+        // Tests may point "this Mac" mode at a stand-in connector on this Mac.
+        if s.hasPrefix("http://127.0.0.1:"), ProcessInfo.processInfo.environment["BRAIN_TEST_CONNECTOR"] != nil {
+            return URL(string: String(s.dropLast(4)))
+        }
+        #endif
+        guard s.hasPrefix("https://") else { return nil }
         return URL(string: String(s.dropLast(4)))
     }
 
@@ -56,6 +63,7 @@ final class LocalBrain: Sendable {
             return await questions(new: path.hasSuffix("new"), body: body, onEvent: onEvent)
         }
         if path == "api/mirror/new" { return await newReading(onEvent: onEvent) }
+        if path == "api/mirror/portrait" { return await writePortrait(onEvent: onEvent) }
         let memories: [[String: Any]]
         do { memories = try await memoriesList() } catch { await onEvent(["t": "error", "code": "unreachable"]); return }
         let engine = ClaudeEngine.shared
@@ -173,6 +181,28 @@ final class LocalBrain: Sendable {
         }
     }
 
+    /// The portrait at the top of the You pane. 1 Claude request; it can run while a reading does.
+    private func writePortrait(onEvent: @escaping @Sendable ([String: Any]) async -> Void) async {
+        let store = LocalMirror.shared
+        let engine = ClaudeEngine.shared
+        func fail(_ code: String) async { await onEvent(["t": "error", "code": code]) }
+        guard engine.on else { return await fail("claude_off") }
+        guard store.claim(portrait: true) else { return await fail("busy") }
+        defer { store.release(portrait: true) }
+        let memories: [[String: Any]]
+        do { memories = try await memoriesList() } catch { return await fail("unreachable") }
+        do {
+            await onEvent(["t": "start", "left": max(0, engine.left - 1)])
+            let found = store.setPortrait(try await engine.portrait(memories: memories))
+            await onEvent(["t": "result", "portrait": LocalMirror.dict(found)])
+            await onEvent(["t": "done"])
+        } catch let f as ClaudeFailure {
+            await fail(f.code)
+        } catch {
+            await fail("failed")
+        }
+    }
+
     /// That's Me saves the insight as a memory; Not Me records it so later readings skip it. No Claude request.
     private func judgeInsight(keep: Bool, _ body: Data?) async throws -> [String: Any] {
         let store = LocalMirror.shared
@@ -184,8 +214,13 @@ final class LocalBrain: Sendable {
             store.mark(id, index, kept: false)
             return ["status": "rejected", "memoryId": 0]
         }
-        let d = try await forward("POST", "api/memories", try json(["content": found.memory, "category": "insight"]))
-        let mid = (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["id"] as? Int ?? 0
+        let (status, d) = try await send("POST", "api/memories", try json(["content": found.memory, "category": "insight"]))
+        let out = (try? JSONSerialization.jsonObject(with: d) as? [String: Any]) ?? [:]
+        // 409 duplicate: the Brain already has this in other words (it turns near-copies away). That counts too.
+        guard (200..<300).contains(status) || (status == 409 && out["error"] as? String == "duplicate") else {
+            throw BrainError.server(status == 401 || status == 403 ? "connector_refused" : "save_failed")
+        }
+        let mid = out["id"] as? Int ?? 0
         store.mark(id, index, kept: true, memoryId: mid)
         return ["status": "kept", "memoryId": mid]
     }
@@ -201,6 +236,15 @@ final class LocalBrain: Sendable {
     // MARK: The connector
 
     private func forward(_ method: String, _ path: String, _ body: Data?) async throws -> Data {
+        let (status, data) = try await send(method, path, body)
+        if (200..<300).contains(status) { return data }
+        if status == 401 || status == 403 { throw BrainError.server("connector_refused") }
+        let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String ?? "error \(status)"
+        throw BrainError.server(code)
+    }
+
+    /// One request to the connector: its status and body, whatever the status.
+    private func send(_ method: String, _ path: String, _ body: Data?) async throws -> (Int, Data) {
         guard let base else { throw BrainError.signedOut }
         let parts = path.split(separator: "?", maxSplits: 1).map(String.init)
         var url = base.appending(path: parts[0])
@@ -217,11 +261,7 @@ final class LocalBrain: Sendable {
         }
         let data: Data, response: URLResponse
         do { (data, response) = try await URLSession.shared.data(for: req) } catch { throw BrainError.offline }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if (200..<300).contains(status) { return data }
-        if status == 401 || status == 403 { throw BrainError.server("connector_refused") }
-        let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String ?? "error \(status)"
-        throw BrainError.server(code)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
     }
 
     private func fetchJSON(_ method: String, _ path: String) async throws -> [String: Any] {

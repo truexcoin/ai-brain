@@ -86,7 +86,7 @@
         <button class="tabs__tab" role="tab" id="tabbtn-questions" aria-controls="tab-questions" aria-selected="false" tabindex="-1" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z"/><path d="M10 8.6a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9v.4M12 13.6v.1"/></svg>Questions</button>
         <button class="tabs__tab" role="tab" id="tabbtn-mirror" aria-controls="tab-mirror" aria-selected="false" tabindex="-1" type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg>Mirror</button>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg>You</button>
         <span class="tabs__glow" aria-hidden="true"></span>
       </div>
       <button class="railbtn" id="import-btn" type="button">
@@ -181,7 +181,28 @@
       </div>
 
       <div class="tabpanel quiz" id="tab-mirror" role="tabpanel" aria-labelledby="tabbtn-mirror" hidden>
-        <div class="quiz__intro">
+        <div class="you" id="you">
+          <section class="you__portrait" id="you-portrait" aria-labelledby="you-headline" aria-live="polite" aria-busy="false">
+            <p class="you__kicker">Your portrait</p>
+            <h3 class="you__headline" id="you-headline"></h3>
+            <div class="you__parts" id="you-parts"></div>
+            <p class="you__meta"><span id="you-when"></span><button class="you__refresh" id="you-refresh" type="button">Refresh</button></p>
+          </section>
+          <section class="you__block" aria-labelledby="you-brain-h">
+            <h4 class="you__h" id="you-brain-h">Your Brain</h4>
+            <p class="you__line" id="you-count"></p>
+            <div class="you__bar" id="you-bar" role="img"></div>
+            <ul class="you__legend" id="you-legend"></ul>
+            <p class="you__line you__line--dim" id="you-sources"></p>
+          </section>
+          <section class="you__block" aria-labelledby="you-quiz-h">
+            <h4 class="you__h" id="you-quiz-h">Questions</h4>
+            <p class="you__line" id="you-questions"></p>
+            <ul class="you__legend" id="you-quiz-topics"></ul>
+            <button class="btn btn--ghost btn--small you__go" id="you-quiz" type="button">Answer Questions</button>
+          </section>
+        </div>
+        <div class="quiz__intro mirror__intro">
           <span class="quiz__orb mirror__orb" aria-hidden="true"></span>
           <h3 class="ask__title">Mirror</h3>
           <p class="ask__text">Claude reads everything in your Brain and tells you what it sees in you that you might not see yourself, and what to change. It doesn’t soften anything.</p>
@@ -190,6 +211,7 @@
             <div><dt>That’s Me</dt><dd id="mirror-kept">0</dd></div>
             <div><dt>Not Me</dt><dd id="mirror-rejected">0</dd></div>
           </dl>
+          <ul class="you__owned" id="you-owned" aria-label="Insights you said were you" hidden></ul>
           <button class="btn btn--primary quiz__go" id="mirror-start" type="button">Read Me</button>
           <button class="btn btn--ghost" id="mirror-last" type="button" hidden>Open Last Reading</button>
           <p class="quiz__waiting" id="mirror-waiting" hidden></p>

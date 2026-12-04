@@ -628,8 +628,9 @@ class Questions:
     def status(self) -> dict:
         with self.lock:
             st = self.state
+            covered = list(dict.fromkeys(t["topic"] for t in reversed(st["topics"]) if isinstance(t, dict)))[:10]
             return {"round": st["round"], "answered": st["answered"], "learned": st["learned"], "rounds": st["rounds"],
-                    "busy": self.busy}
+                    "topics": covered, "busy": self.busy}
 
     def claim(self) -> bool:
         with self.lock:
@@ -677,13 +678,15 @@ class Questions:
 class Mirror:
     """The Mirror tab: Claude reads the whole Brain and gives a brutally honest reading of up to 5
     insights. That's Me saves one as a memory; Not Me records its headline so later readings skip it.
-    The latest reading is kept here so the website and the Mac app share it."""
+    The latest reading is kept here so the website and the Mac app share it, and so is the portrait at
+    the top of the You tab (a plain summary of the whole Brain, with the fingerprint it was written from)."""
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self.lock = threading.Lock()
         self.busy = False
-        self.state = {"reading": None, "rejected": [], "kept": [], "readings": 0}
+        self.portrait_busy = False
+        self.state = {"reading": None, "rejected": [], "kept": [], "readings": 0, "portrait": None}
         if path and path.exists():
             try:
                 saved = json.loads(path.read_text())
@@ -705,18 +708,27 @@ class Mirror:
         with self.lock:
             st = self.state
             return {"reading": st["reading"], "kept": len(st["kept"]), "rejected": len(st["rejected"]),
-                    "readings": st["readings"], "busy": self.busy}
+                    "readings": st["readings"], "busy": self.busy, "portrait": st["portrait"],
+                    "portraitBusy": self.portrait_busy}
 
-    def claim(self) -> bool:
+    def claim(self, portrait: bool = False) -> bool:
         with self.lock:
-            if self.busy:
+            flag = "portrait_busy" if portrait else "busy"
+            if getattr(self, flag):
                 return False
-            self.busy = True
+            setattr(self, flag, True)
             return True
 
-    def release(self) -> None:
+    def release(self, portrait: bool = False) -> None:
         with self.lock:
-            self.busy = False
+            setattr(self, "portrait_busy" if portrait else "busy", False)
+
+    def set_portrait(self, portrait: dict, fingerprint: str) -> dict:
+        with self.lock:
+            self.state["portrait"] = {**portrait, "fingerprint": fingerprint,
+                                      "when": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            self._save()
+            return self.state["portrait"]
 
     def context(self) -> tuple[list[str], list[str]]:
         with self.lock:
@@ -751,12 +763,20 @@ class Mirror:
             self._save()
 
 
-def brain_create(content: str, category: str) -> int | None:
-    """Saves one new memory; returns its id (0 if the Brain didn't say), or None if it wasn't saved."""
+def brain_create(content: str, category: str, dupe_ok: bool = False) -> int | None:
+    """Saves one new memory; returns its id (0 if the Brain didn't say), or None if it wasn't saved.
+    With dupe_ok, a memory the Brain turns away as a near-copy of one it has gives that one's id."""
     body = {"content": content, "category": category}
+
+    def the_id(out) -> int:
+        mid = out.get("id", 0) if isinstance(out, dict) else 0
+        return mid if isinstance(mid, int) and not isinstance(mid, bool) else 0
+
     if demo is not None:
         code, out = demo.create(body)
-        return int(out.get("id", 0)) if code in (200, 201) else None
+        if code in (200, 201) or (dupe_ok and code == 409 and out.get("error") == "duplicate"):
+            return the_id(out)
+        return None
     req = urllib.request.Request(BASE + "/api/memories", data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "Accept": "application/json"})
     try:
@@ -764,10 +784,18 @@ def brain_create(content: str, category: str) -> int | None:
             if r.status not in (200, 201):
                 return None
             try:
-                mid = json.loads(r.read() or b"{}").get("id", 0)
-            except (json.JSONDecodeError, AttributeError):
-                mid = 0
-            return mid if isinstance(mid, int) else 0
+                return the_id(json.loads(r.read() or b"{}"))
+            except json.JSONDecodeError:
+                return 0
+    except urllib.error.HTTPError as e:
+        if dupe_ok and e.code == 409:
+            try:
+                out = json.loads(e.read(4096) or b"{}")
+            except (json.JSONDecodeError, OSError):
+                return None
+            if isinstance(out, dict) and out.get("error") == "duplicate":
+                return the_id(out)
+        return None
     except Exception:  # noqa: BLE001
         return None
 
@@ -1348,7 +1376,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._send_json(404, {"error": "not found"})
         if path == "/api/mirror" and self.command == "GET":
             return self._send_json(200, mirror.status())
-        if self.command != "POST" or path not in ("/api/mirror/new", "/api/mirror/keep", "/api/mirror/reject"):
+        if self.command != "POST" or path not in ("/api/mirror/new", "/api/mirror/keep", "/api/mirror/reject",
+                                                  "/api/mirror/portrait"):
             return self._send_json(404, {"error": "not found"})
         try:
             payload = json.loads(body or b"{}")
@@ -1367,7 +1396,8 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/mirror/reject":
                 mirror.mark(rid, index, "rejected")
                 return self._send_json(200, {"status": "rejected", "memoryId": 0})
-            mid = brain_create(found["memory"], "insight")
+            # Already in the Brain in other words (the connector turns near-copies away): that counts too.
+            mid = brain_create(found["memory"], "insight", dupe_ok=True)
             if mid is None:
                 return self._send_json(502, {"error": "unreachable"})
             mirror.mark(rid, index, "kept", mid)
@@ -1375,10 +1405,11 @@ class Handler(SimpleHTTPRequestHandler):
 
         if not (ai and ai.on):
             return self._send_json(503, {"error": "claude_off"})
-        if not mirror.claim():
+        portrait = path == "/api/mirror/portrait"
+        if not mirror.claim(portrait):
             return self._send_json(409, {"error": "busy"})
         if not claude.SLOTS.acquire(blocking=False):
-            mirror.release()
+            mirror.release(portrait)
             return self._send_json(429, {"error": "busy"})
         try:
             memories = self._memories()
@@ -1386,6 +1417,12 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._send_json(502, {"error": "unreachable"})
             if not usage.take():
                 return self._send_json(429, {"error": "daily_limit"})
+            if portrait:
+                def write() -> dict:
+                    found = mirror.set_portrait(ai.portrait(memories), claude.fingerprint(memories))
+                    sys.stderr.write(f"portrait: {len(found['parts'])} parts\n")
+                    return {"t": "result", "portrait": found}
+                return self._stream(self._in_thread(write), left=usage.left())
             rejected, kept = mirror.context()
             def read() -> dict:
                 reading = mirror.start(ai.mirror(memories, rejected, kept))
@@ -1394,7 +1431,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self._stream(self._in_thread(read), left=usage.left())
         finally:
             claude.SLOTS.release()
-            mirror.release()
+            mirror.release(portrait)
 
     @staticmethod
     def _in_thread(fn):

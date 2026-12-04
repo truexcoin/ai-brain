@@ -1,4 +1,5 @@
-// Mirror: Claude reads the whole Brain and says, bluntly, what it sees in the user that they might not
+// You: an overview of the whole Brain (a portrait Claude writes by itself, topics, Questions) above
+// Mirror. Mirror: Claude reads the whole Brain and says, bluntly, what it sees in the user that they might not
 // see themselves, with one thing to change for each. That's Me saves an insight as a memory; Not Me
 // makes later readings skip it. The panel shows where things stand; the reading happens on the same
 // floating glass card as Questions (MirrorOverlay), one insight at a time.
@@ -8,10 +9,15 @@ import SwiftUI
 
 struct MirrorPane: View {
     @Environment(BrainModel.self) private var brain
+    @Environment(AppModel.self) private var model
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                YouOverview()
+
+                Text("Mirror").font(Site.title(21)).foregroundStyle(Site.ink).padding(.top, 8)
+                    .accessibilityAddTraits(.isHeader)
                 Text("Claude reads everything in your Brain and tells you what it sees in you that you might not see yourself, and what to change. It doesn't soften anything.")
                     .font(.system(size: 14.5)).foregroundStyle(Site.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -21,6 +27,16 @@ struct MirrorPane: View {
                         stat(brain.mReadings, "readings")
                         stat(brain.mKept, "that's me")
                         stat(brain.mRejected, "not me")
+                    }
+                }
+
+                if !owned.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("You said these were you").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Site.ink3)
+                        ForEach(owned) { m in
+                            Button { show(m.id) } label: { NoteChip(text: m.content) }
+                                .buttonStyle(.plain).help("Show this memory")
+                        }
                     }
                 }
 
@@ -90,6 +106,16 @@ struct MirrorPane: View {
         .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Site.line2))
     }
 
+    private var owned: [Memory] {
+        Array(brain.memories.filter { $0.category == "insight" }.sorted { ($0.created_at ?? "") > ($1.created_at ?? "") }.prefix(6))
+    }
+
+    private func show(_ id: Int) {
+        brain.topic = nil
+        model.pane = .memories
+        brain.selected = id
+    }
+
     private func stat(_ n: Int, _ label: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("\(n)").font(Site.title(22).monospacedDigit()).foregroundStyle(Site.ink)
@@ -105,6 +131,246 @@ struct MirrorPane: View {
 
 private extension String {
     var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
+}
+
+// MARK: - You: the overview above Mirror
+
+/// A memory's text as a small tappable card (portrait evidence, owned insights).
+struct NoteChip: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.system(size: 13)).foregroundStyle(Site.ink2)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white.opacity(0.04), in: .rect(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Site.line))
+            .contentShape(.rect)
+    }
+}
+
+struct YouOverview: View {
+    @Environment(BrainModel.self) private var brain
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var open: Set<String> = []
+    @State private var breathe = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            portraitCard
+            block("Your Brain") { brainBlock }
+            block("Questions") { questionsBlock }
+        }
+        .task {
+            await brain.loadQuestions()
+            await brain.loadMirror()
+            await brain.maybePortrait()
+        }
+        .onChange(of: brain.loaded) { Task { await brain.maybePortrait() } }
+    }
+
+    // MARK: Portrait
+
+    private var portraitCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Your portrait").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color(hex: "#9fdcff"))
+            if let p = brain.portrait {
+                Text(p.headline).font(Site.title(20)).foregroundStyle(Site.ink)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 6)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(p.parts) { part in
+                    Divider().overlay(Site.line).padding(.vertical, 12)
+                    Text(part.heading).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Site.ink3)
+                    Text(part.text).font(.system(size: 14.5)).foregroundStyle(Site.ink).lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+                    evidence(part)
+                }
+            } else {
+                Text(brain.portraitLoading ? "Writing your portrait…" : "Your portrait isn't written yet.")
+                    .font(Site.title(20)).foregroundStyle(brain.portraitLoading ? Site.ink2 : Site.ink)
+                    .opacity(brain.portraitLoading && !reduceMotion && breathe ? 0.55 : 1)
+                    .animation(brain.portraitLoading && !reduceMotion ? .easeInOut(duration: 1.1).repeatForever() : .default, value: breathe)
+                    .onAppear { breathe = true }
+                    .padding(.top, 6)
+                if brain.portraitLoading {
+                    Text("Claude is reading everything in your Brain. The rest of this page is ready below.")
+                        .font(.system(size: 13.5)).foregroundStyle(Site.ink2)
+                        .fixedSize(horizontal: false, vertical: true).padding(.top, 8)
+                }
+            }
+            if let e = brain.portraitError, !brain.portraitLoading {
+                Label(e, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(Color(hex: "#ffb25c"))
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+            }
+            HStack {
+                if let p = brain.portrait {
+                    if brain.portraitLoading { Text("Writing a new one…") }
+                    else if let w = p.when { Text("Written \(w.formatted(.relative(presentation: .named)))") }
+                }
+                Spacer()
+                if !(brain.portraitLoading && brain.portrait == nil) {
+                    Button(brain.portrait == nil ? "Write It Now" : "Refresh") { Task { await brain.writePortrait() } }
+                        .buttonStyle(GlassCapsuleStyle())
+                        .controlSize(.small)
+                        .disabled(brain.portraitLoading)
+                        .help("Claude writes it again. 1 Claude request.")
+                }
+            }
+            .font(.system(size: 12.5)).foregroundStyle(Site.ink3)
+            .padding(.top, 14)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            ZStack {
+                Color.white.opacity(0.03)
+                RadialGradient(colors: [Color(hex: "#5ee1ff").opacity(0.13), .clear], center: .topLeading, startRadius: 0, endRadius: 320)
+                RadialGradient(colors: [Site.accent.opacity(0.16), .clear], center: .bottomTrailing, startRadius: 0, endRadius: 320)
+            }
+            .clipShape(.rect(cornerRadius: 22))
+        }
+        .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Site.line2))
+    }
+
+    @ViewBuilder private func evidence(_ part: Portrait.Part) -> some View {
+        let notes = part.ids.compactMap { brain.memory($0) }
+        if !notes.isEmpty {
+            let isOpen = open.contains(part.title)
+            Button {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    if isOpen { open.remove(part.title) } else { open.insert(part.title) }
+                }
+            } label: {
+                Label("Based on \(notes.count) \(notes.count == 1 ? "note" : "notes")", systemImage: isOpen ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 12.5, weight: .medium)).foregroundStyle(Site.ink3)
+            }
+            .buttonStyle(.plain).padding(.top, 8)
+            if isOpen {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(notes) { m in
+                        Button { show(m.id) } label: { NoteChip(text: m.content) }
+                            .buttonStyle(.plain).help("Show this memory")
+                    }
+                }
+                .padding(.top, 6)
+            }
+        }
+    }
+
+    // MARK: Your Brain
+
+    @ViewBuilder private var brainBlock: some View {
+        let topics = brain.topics, total = brain.memories.count
+        let top = Array(topics.prefix(7)), rest = topics.dropFirst(7).reduce(0) { $0 + $1.count }
+        Text(brain.loaded ? "\(total) \(total == 1 ? "memory" : "memories") in \(topics.count) \(topics.count == 1 ? "topic" : "topics").\(weekLine)" : "Loading…")
+            .font(.system(size: 13.5)).foregroundStyle(Site.ink2)
+        if total > 0 {
+            GeometryReader { geo in
+                let gaps = CGFloat(top.count + (rest > 0 ? 1 : 0) - 1) * 3
+                let unit = max(0, geo.size.width - gaps) / CGFloat(max(total, 1))
+                HStack(spacing: 3) {
+                    ForEach(top, id: \.name) { t in
+                        Capsule().fill(Color(hex: TopicColor.hex(t.name)))
+                            .frame(width: max(6, unit * CGFloat(t.count)))
+                            .shadow(color: Color(hex: TopicColor.hex(t.name)).opacity(0.5), radius: 4)
+                    }
+                    if rest > 0 { Capsule().fill(Site.line2).frame(width: max(6, unit * CGFloat(rest))) }
+                }
+            }
+            .frame(height: 10)
+            .padding(.vertical, 4)
+            .accessibilityElement()
+            .accessibilityLabel(top.map { "\($0.name) \($0.count)" }.joined(separator: ", "))
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
+                ForEach(top, id: \.name) { t in
+                    Button {
+                        brain.topic = t.name
+                        model.pane = .memories
+                    } label: { chip(t.name, "\(t.name) \(t.count)") }
+                    .buttonStyle(.plain).help("Show \(t.name) memories")
+                }
+                if rest > 0 { chip(nil, "\(topics.count - 7) more (\(rest))") }
+            }
+        }
+        if !sources.isEmpty {
+            Text("Saved by \(sources).").font(.system(size: 12.5)).foregroundStyle(Site.ink3)
+                .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+        }
+    }
+
+    private var weekLine: String {
+        let since = Date.now.addingTimeInterval(-7 * 86400)
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let g = ISO8601DateFormatter()
+        let n = brain.memories.filter { m in
+            guard let s = m.created_at, let d = f.date(from: s) ?? g.date(from: s) else { return false }
+            return d >= since
+        }.count
+        return n > 0 ? " \(n) added this week." : ""
+    }
+
+    private var sources: String {
+        var by: [String: Int] = [:]
+        for m in brain.memories { by[m.sourceName, default: 0] += 1 }
+        let items = by.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }.prefix(5).map { "\($0.key) (\($0.value))" }
+        guard let last = items.last else { return "" }
+        return items.count == 1 ? last : items.dropLast().joined(separator: ", ") + " and " + last
+    }
+
+    private func chip(_ topic: String?, _ label: String) -> some View {
+        HStack(spacing: 6) {
+            if let topic {
+                Circle().fill(Color(hex: TopicColor.hex(topic))).frame(width: 8, height: 8)
+                    .shadow(color: Color(hex: TopicColor.hex(topic)), radius: 3)
+            }
+            Text(label).lineLimit(1)
+        }
+        .font(.system(size: 12.5)).foregroundStyle(Site.ink2)
+        .padding(.horizontal, 10).frame(height: 28)
+        .background(Color.white.opacity(0.04), in: .capsule)
+        .overlay(Capsule().strokeBorder(Site.line))
+        .contentShape(.capsule)
+    }
+
+    // MARK: Questions
+
+    @ViewBuilder private var questionsBlock: some View {
+        Text(brain.qRounds > 0
+             ? "\(brain.qRounds) \(brain.qRounds == 1 ? "round" : "rounds") so far. Your Brain learned \(brain.qLearned) \(brain.qLearned == 1 ? "fact" : "facts") from your answers."
+             : "No rounds yet. Answer five questions and your Brain fills in what it doesn't know.")
+            .font(.system(size: 13.5)).foregroundStyle(Site.ink2)
+            .fixedSize(horizontal: false, vertical: true)
+        if !brain.qTopics.isEmpty {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
+                ForEach(brain.qTopics.prefix(8), id: \.self) { chip($0, $0) }
+            }
+            .padding(.top, 4)
+        }
+        Button(brain.qRound != nil ? "Continue Questions" : "Answer Questions") { model.pane = .questions }
+            .buttonStyle(GlassCapsuleStyle())
+            .padding(.top, 6)
+    }
+
+    private func block<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(Site.title(15)).foregroundStyle(Site.ink).accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.025), in: .rect(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Site.line))
+    }
+
+    private func show(_ id: Int) {
+        brain.topic = nil
+        model.pane = .memories
+        brain.selected = id
+    }
 }
 
 // MARK: - Over the map

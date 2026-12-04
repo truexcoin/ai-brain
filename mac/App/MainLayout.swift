@@ -117,7 +117,7 @@ struct SideMenu: View {
                 navRow(.ask, "Ask", "sparkles", count: nil)
                 navRow(.tidy, "Tidy", "wand.and.sparkles", count: nil)
                 navRow(.questions, "Questions", "questionmark.bubble", count: nil)
-                navRow(.mirror, "Mirror", "eye", count: nil)
+                navRow(.mirror, "You", "eye", count: nil)
                 navRow(.todo, "To-do", "checklist", count: model.tasks.isEmpty ? nil : model.tasks.count)
             }
             .padding(.horizontal, 10)
@@ -399,7 +399,7 @@ struct SidePanel: View {
         case .ask: "Ask"
         case .tidy: "Tidy"
         case .questions: "Questions"
-        case .mirror: "Mirror"
+        case .mirror: "You"
         case .todo: "To-do"
         }
     }
