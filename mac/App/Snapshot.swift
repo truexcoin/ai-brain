@@ -469,7 +469,191 @@ enum Snapshot {
         exit(0)
     }
 
+    /// BRAIN_TEST_MOVE=1 with BRAIN_TEST_KEYCHAIN=1 (an in-memory Keychain), BRAIN_TEST_SERVER_URL=<a local Brain
+    /// Server>, BRAIN_TEST_SUPABASE=<a stand-in Supabase connector on this Mac> and BRAIN_TEST_PEOPLE=name:password,…
+    /// (three people the local server has): sign-in, account, Perplexity, then moves from the stand-in to the
+    /// server, Switch Back, a refused move and a move that picks up halfway. Prints checks and counts only,
+    /// never an address or password. Exits 1 if any check fails.
+    static func runServer(_ model: AppModel) async {
+        let env = ProcessInfo.processInfo.environment
+        var failures = 0
+        func say(_ s: String) { print("SERVER \(s)"); fflush(stdout) }
+        func check(_ ok: Bool, _ what: String) {
+            if !ok { failures += 1 }
+            say("\(ok ? "PASS" : "FAIL") \(what)")
+        }
+        func clearKeychain() {
+            for l in BrainServer.labels { Keychain.set("connector-\(l)", nil); Keychain.set("supabase-connector-\(l)", nil) }
+            MoveRecord.movedAt = nil
+        }
+        func ids(_ data: Data?, _ key: String) -> [Int: [String: Any]] {
+            let rows = data.flatMap { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?[key] as? [[String: Any]] } ?? []
+            return Dictionary(rows.compactMap { r in (r["id"] as? Int).map { ($0, r) } }, uniquingKeysWith: { a, _ in a })
+        }
+        guard TestStore.on, let serverText = env["BRAIN_TEST_SERVER_URL"], let supabase = env["BRAIN_TEST_SUPABASE"],
+              let supabaseBase = LocalBrain.connectorBase(supabase) else {
+            say("needs BRAIN_TEST_KEYCHAIN, BRAIN_TEST_SERVER_URL and BRAIN_TEST_SUPABASE"); exit(1)
+        }
+        let people = (env["BRAIN_TEST_PEOPLE"] ?? "").split(separator: ",").map { $0.split(separator: ":", maxSplits: 1).map(String.init) }
+        guard people.count >= 3, people.allSatisfy({ $0.count == 2 }) else { say("needs BRAIN_TEST_PEOPLE with three people"); exit(1) }
+        let (a, b, c) = (people[0], people[1], people[2])
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap-server")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        clearKeychain()
+
+        // Addresses
+        check(BrainServer.address("mybrain.example.com")?.absoluteString == "https://mybrain.example.com", "a bare host becomes https://host")
+        check(BrainServer.address(" https://MyBrain.Example.com/admin/?x=1#y ")?.absoluteString == "https://mybrain.example.com", "a full https address loses its path")
+        check(BrainServer.address("https://mybrain.example.com:8443/")?.absoluteString == "https://mybrain.example.com:8443", "a port is kept")
+        check(BrainServer.address("http://mybrain.example.com") == nil, "plain http is refused")
+        check(BrainServer.address("ftp://mybrain.example.com") == nil, "another scheme is refused")
+        check(BrainServer.address("https://user:pw@mybrain.example.com") == nil, "an address with a user is refused")
+        check(BrainServer.address("") == nil && BrainServer.address("nodots") == nil, "empty and dotless hosts are refused")
+        check(BrainServer.address("http://localhost:4811") != nil && BrainServer.address("http://127.0.0.1:4811/x") != nil,
+              "http on this Mac is allowed on a test run")
+        check(BrainServer.address("http://example.com:4811") == nil, "http elsewhere is refused even on a test run")
+        check(!BrainServer.isServer(supabase), "the stand-in Supabase connector isn't a server connector")
+        check(!BrainServer.isServer("https://abcdefgh.supabase.co/functions/v1/brain/AAAAAAAAAAAAAAAAAAAAAAAAAAAA/mcp"), "a Supabase connector isn't a server connector")
+        check(BrainServer.isServer("https://mybrain.example.com/b/AAAAAAAAAAAAAAAAAAAAAAAAAAAA/mcp"), "a server connector is recognised")
+        check(!BrainServer.isServer("https://mybrain.example.com/b/short/mcp"), "a short key isn't")
+
+        // Sign in from setup: a wrong password, then the right one typed loosely
+        let setup = SetupModel()
+        setup.stage = .server
+        setup.serverAddress = serverText
+        setup.serverName = a[0]
+        setup.serverPassword = "wrong-wrong-wrong-wrong"
+        await setup.signInToServer()
+        check(setup.stage == .server && (setup.error ?? "").contains("don't match"), "a wrong password shows the server's message")
+        check(Keychain.get("connector-dashboard") == nil, "a wrong password saves nothing")
+        window(WelcomeView().environment(model), 900, 820, dir.appending(path: "setup-welcome.png"))
+        window(WelcomeView(setup: setup).environment(model), 900, 760, dir.appending(path: "setup-server-error.png"))
+        setup.serverAddress = "mybrain"
+        setup.serverPassword = a[1]
+        await setup.signInToServer()
+        check(setup.stage == .server && (setup.error ?? "").contains("like mybrain.example.com"), "a bad address is explained")
+        setup.serverAddress = serverText + "/some/path"
+        setup.serverName = "  " + a[0].uppercased() + " "
+        setup.serverPassword = " " + a[1].uppercased().replacingOccurrences(of: "-", with: " ") + " "
+        await setup.signInToServer()
+        check(setup.stage == .claude && setup.error == nil && setup.serverPassword.isEmpty, "sign-in goes on to the Claude step")
+        let fourA = BrainServer.labels.compactMap { Keychain.get("connector-\($0)") }
+        check(fourA.count == 4 && Set(fourA).count == 4 && fourA.allSatisfy(BrainServer.isServer), "four different server addresses are saved")
+        check(BrainServer.inUse, "this Mac now counts as on a server")
+        let accountA = try? await BrainServer.account(fourA[3])
+        check(accountA?.name.lowercased() == a[0].lowercased() && accountA?.kind == "brain-server"
+              && accountA?.counts.memories == 0 && accountA?.counts.tasks == 0, "api/account gives the name and empty counts")
+        check(BrainServer.adminPage(of: fourA[3])?.absoluteString == BrainServer.address(serverText)!.absoluteString + "/admin/", "the admin page is the server's /admin/")
+        let perplexity = try? await PerplexityPlugin.makeKey(token: "")
+        check(perplexity != nil && perplexity == fourA[2], "Perplexity uses the sign-in's address without making a key")
+        if let data = try? await LocalBrain.shared.handle("GET", "api/memories", nil) {
+            check(ids(data, "memories").isEmpty, "the new Brain answers through the usual routes")
+        } else { check(false, "the new Brain answers through the usual routes") }
+        model.connected = true
+        window(SettingsView().environment(model), 520, 900, dir.appending(path: "settings-server.png"))
+
+        // Use a Brain I Already Have accepts a server connector
+        let existing = SetupModel()
+        existing.stage = .existing
+        existing.existingAddress = "https://mybrain.example.com/notbrain"
+        await existing.useExisting()
+        check(existing.error != nil && existing.stage == .existing, "Use a Brain I Already Have still refuses junk")
+        existing.existingAddress = fourA[0]
+        await existing.useExisting()
+        check(existing.error == nil && existing.stage == .claude && Keychain.get("connector-dashboard") == fourA[0],
+              "Use a Brain I Already Have takes a server connector")
+        let pasted = "https://mybrain.example.com/b/AAAAAAAAAAAAAAAAAAAAAAAAAAAA/mcp"
+        check(pasted.wholeMatch(of: /https:\/\/[a-z0-9]+\.supabase\.co\/functions\/v1\/brain\/[A-Za-z0-9_-]{20,}\/mcp/) == nil && BrainServer.isServer(pasted),
+              "an https server connector is accepted by Use a Brain I Already Have's check")
+
+        // The stand-in Supabase Brain, read directly for comparing
+        let (_, sm) = (try? await LocalBrain.send("GET", "api/memories", nil, to: supabaseBase)) ?? (0, Data())
+        let (_, st) = (try? await LocalBrain.send("GET", "api/tasks?show=all", nil, to: supabaseBase)) ?? (0, Data())
+        let supaM = ids(sm, "memories"), supaT = ids(st, "tasks")
+        say("stand-in Supabase has \(supaM.count) memories and \(supaT.count) tasks")
+        func sameAsSupabase() async -> Bool {
+            guard let md = try? await LocalBrain.shared.handle("GET", "api/memories", nil),
+                  let td = try? await LocalBrain.shared.handle("GET", "api/tasks?show=all", nil) else { return false }
+            let m = ids(md, "memories"), t = ids(td, "tasks")
+            guard Set(m.keys) == Set(supaM.keys), Set(t.keys) == Set(supaT.keys) else { return false }
+            let memoriesSame = supaM.allSatisfy { id, r in
+                ["content", "category", "source", "created_at", "updated_at"].allSatisfy { m[id]?[$0] as? String == r[$0] as? String }
+            }
+            let tasksSame = supaT.allSatisfy { id, r in
+                let o = t[id] ?? [:]
+                return o["title"] as? String == r["title"] as? String && o["done"] as? Bool == r["done"] as? Bool
+                    && o["due"] as? String == r["due"] as? String && o["notes"] as? String == r["notes"] as? String
+                    && o["priority"] as? Int == r["priority"] as? Int && o["done_at"] as? String == r["done_at"] as? String
+                    && o["created_at"] as? String == r["created_at"] as? String
+            }
+            return memoriesSame && tasksSame
+        }
+
+        // Move from the stand-in Supabase to person B
+        clearKeychain()
+        for l in BrainServer.labels { Keychain.set("connector-\(l)", supabase) }
+        let move = MoveModel()
+        move.address = serverText
+        move.name = b[0]
+        move.password = b[1]
+        window(MoveToServerSheet(move: move).environment(model), 500, 560, dir.appending(path: "move-form.png"))
+        await move.run()
+        check(move.stage == .done && move.error == nil, "the move finishes (error: \(move.error == nil ? "none" : "yes"))")
+        if let e = move.error { say("  \(e)") }
+        check(move.moved.memories == supaM.count && move.moved.tasks == supaT.count, "it reports \(move.moved.memories) memories and \(move.moved.tasks) to-dos")
+        check(move.tasksMayBeMissing, "200 to-dos from Supabase brings the warning")
+        check(BrainServer.inUse && BrainServer.labels.allSatisfy { BrainServer.isServer(Keychain.get("connector-\($0)")) }, "all four addresses switched to the server")
+        check(BrainServer.labels.allSatisfy { Keychain.get("supabase-connector-\($0)") == supabase }, "the Supabase addresses are kept for Switch Back")
+        check(MoveRecord.movedAt.map { abs($0.timeIntervalSinceNow) < 120 } ?? false && MoveRecord.canSwitchBack, "the switch date is saved and Switch Back is offered")
+        check((move.claudeCode ?? "").hasPrefix("Test run"), "Claude Code is left alone on a test run")
+        check(await sameAsSupabase(), "the server has every memory and to-do, same ids and same text")
+        window(MoveToServerSheet(move: move).environment(model), 500, 760, dir.appending(path: "move-done.png"))
+        await windowAfterTasks(SettingsView().environment(model), 520, 900, dir.appending(path: "settings-after-move.png"))
+
+        // Moving again from a server is refused at once
+        let again = MoveModel()
+        again.address = serverText; again.name = b[0]; again.password = b[1]
+        await again.run()
+        check(again.stage == .form && (again.error ?? "").contains("already on a server"), "a Mac already on a server can't move again")
+
+        // Something new on the server, then Switch Back, then a move into that Brain is refused and changes nothing
+        let wrote = try? await LocalBrain.shared.handle("POST", "api/memories", try? JSONSerialization.data(withJSONObject: ["content": "Written on the server after the move", "category": "general"]))
+        check(wrote != nil, "a memory can be saved on the server after the move")
+        check(MoveRecord.switchBack(), "Switch Back works")
+        check(BrainServer.labels.allSatisfy { Keychain.get("connector-\($0)") == supabase } && !BrainServer.inUse, "Switch Back restores the Supabase addresses")
+        check(MoveRecord.movedAt == nil && Keychain.get("supabase-connector-dashboard") == nil && !MoveRecord.canSwitchBack, "Switch Back forgets the saved copies")
+        window(SettingsView().environment(model), 520, 900, dir.appending(path: "settings-supabase.png"))
+        let refused = MoveModel()
+        refused.address = serverText; refused.name = b[0]; refused.password = b[1]
+        await refused.run()
+        check(refused.stage == .moving && (refused.error ?? "").contains("aren't from this one") && (refused.error ?? "").contains("Nothing changed"),
+              "a move into a Brain with other notes is refused plainly")
+        check(BrainServer.labels.allSatisfy { Keychain.get("connector-\($0)") == supabase } && MoveRecord.movedAt == nil
+              && Keychain.get("supabase-connector-dashboard") == nil, "a refused move changes nothing on this Mac")
+        window(MoveToServerSheet(move: refused).environment(model), 500, 560, dir.appending(path: "move-refused.png"))
+
+        // A move that stopped halfway: person C already has the first 100 memories
+        if let sc = try? await BrainServer.signIn(BrainServer.address(serverText)!, name: c[0], password: c[1]),
+           let cb = sc.connectors["dashboard"].flatMap(LocalBrain.connectorBase) {
+            let first = supaM.keys.sorted().prefix(100).map { id in supaM[id]!.filter { MoveModel.memoryKeys.contains($0.key) } }
+            let (status, _) = (try? await LocalBrain.send("POST", "api/import", try JSONSerialization.data(withJSONObject: ["memories": first, "tasks": []] as [String: Any]), to: cb)) ?? (0, Data())
+            check(status == 200, "half a move into C sent first")
+        } else { check(false, "half a move into C sent first") }
+        let resume = MoveModel()
+        resume.address = serverText; resume.name = c[0]; resume.password = c[1]
+        await resume.run()
+        check(resume.stage == .done && resume.error == nil, "a move that stopped halfway finishes")
+        check(resume.total == supaM.count - 100 + supaT.count, "it sent only what was missing (\(resume.total))")
+        check(await sameAsSupabase(), "C's Brain matches Supabase exactly")
+        check(MoveRecord.switchBack(), "and switches back for the next run")
+
+        say(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
+        say("SNAPSHOTS \(dir.path)")
+        exit(failures == 0 ? 0 : 1)
+    }
+
     static func run(_ model: AppModel, _ brain: BrainModel) async {
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_MOVE"] != nil { return await runServer(model) }
         if localTest, ProcessInfo.processInfo.environment["BRAIN_TEST_MIRROR"] != nil { return await runMirrorLocal(model, brain) }
         if localTest { return await runLocal(model, brain) }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_MIRROR"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {
@@ -534,6 +718,24 @@ enum Snapshot {
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
         host.cacheDisplay(in: host.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        win.orderOut(nil)
+    }
+
+    /// Like window(), but lets the view's own .task work (network calls) finish before drawing it.
+    private static func windowAfterTasks(_ content: some View, _ w: CGFloat, _ h: CGFloat, _ url: URL) async {
+        let host = NSHostingView(rootView: NavigationStack { content }.background(Color(red: 0.11, green: 0.11, blue: 0.13)).preferredColorScheme(.dark).tint(Color(hex: "#a597ff")))
+        let win = NSWindow(contentRect: CGRect(x: -4000, y: -4000, width: w, height: h), styleMask: [.titled, .fullSizeContentView],
+                           backing: .buffered, defer: false)
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.contentView = host
+        win.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        try? await Task.sleep(for: .seconds(2))
+        host.layoutSubtreeIfNeeded()
+        if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        }
         win.orderOut(nil)
     }
 

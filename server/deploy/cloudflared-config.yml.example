@@ -1,0 +1,13 @@
+# Cloudflare Tunnel for Brain Server. Goes in /etc/cloudflared/config.yml in container 306.
+# Only mybrain.truexsystems.com is served; anything else gets a 404.
+# Replace <tunnel-id> with the id `cloudflared tunnel create brain-server` printed, and copy its
+# credentials JSON from /root/.cloudflared/ to /etc/cloudflared/ (never print it).
+# See ~/Projects/HOME-SERVER.md, "Giving it a public address".
+tunnel: <tunnel-id>
+credentials-file: /etc/cloudflared/<tunnel-id>.json
+# warn, so visitors' requests aren't logged by the connector.
+loglevel: warn
+ingress:
+  - hostname: mybrain.truexsystems.com
+    service: http://127.0.0.1:4800
+  - service: http_status:404

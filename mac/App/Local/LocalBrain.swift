@@ -9,11 +9,16 @@ final class LocalBrain: Sendable {
     static let shared = LocalBrain()
 
     /// The connector address up to the key, without /mcp.
-    var base: URL? {
-        guard let s = Keychain.get("connector-dashboard"), s.hasSuffix("/mcp") else { return nil }
+    var base: URL? { Keychain.get("connector-dashboard").flatMap(Self.connectorBase) }
+
+    /// A connector address (on Supabase or a Brain Server) without its /mcp, if it's one the app may use.
+    static func connectorBase(_ s: String) -> URL? {
+        guard s.hasSuffix("/mcp") else { return nil }
         #if DEBUG
-        // Tests may point "this Mac" mode at a stand-in connector on this Mac.
-        if s.hasPrefix("http://127.0.0.1:"), ProcessInfo.processInfo.environment["BRAIN_TEST_CONNECTOR"] != nil {
+        // Tests may point "this Mac" mode at a stand-in connector, or a Brain Server, on this Mac.
+        let env = ProcessInfo.processInfo.environment
+        if s.hasPrefix("http://127.0.0.1:") || s.hasPrefix("http://localhost:"),
+           env["BRAIN_TEST_CONNECTOR"] != nil || env["BRAIN_TEST_SERVER_URL"] != nil {
             return URL(string: String(s.dropLast(4)))
         }
         #endif
@@ -246,13 +251,20 @@ final class LocalBrain: Sendable {
     /// One request to the connector: its status and body, whatever the status.
     private func send(_ method: String, _ path: String, _ body: Data?) async throws -> (Int, Data) {
         guard let base else { throw BrainError.signedOut }
+        return try await Self.send(method, path, body, to: base)
+    }
+
+    /// One request to any connector (`base` is its address without /mcp): moving to a Brain Server talks
+    /// to the server before this Mac switches to it.
+    static func send(_ method: String, _ path: String, _ body: Data?, to base: URL,
+                     timeout: TimeInterval = 60) async throws -> (Int, Data) {
         let parts = path.split(separator: "?", maxSplits: 1).map(String.init)
         var url = base.appending(path: parts[0])
         if parts.count == 2, var c = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             c.percentEncodedQuery = parts[1]
             url = c.url ?? url
         }
-        var req = URLRequest(url: url, timeoutInterval: 60)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body, ["POST", "PATCH"].contains(method) {

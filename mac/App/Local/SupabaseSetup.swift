@@ -99,7 +99,7 @@ struct SetupError: LocalizedError {
 
 @Observable @MainActor
 final class SetupModel {
-    enum Stage { case welcome, token, project, running, claude, done, existing }
+    enum Stage { case welcome, token, project, running, claude, done, existing, server }
     enum Step: String, CaseIterable { case project, database, connector, keys, check }
 
     var stage: Stage = .welcome
@@ -114,6 +114,9 @@ final class SetupModel {
     var steps: [Step: Bool] = [:]       // false = running, true = finished
     var waitingNote: String?
     var existingAddress = ""
+    var serverAddress = ""
+    var serverName = ""
+    var serverPassword = ""
     private var createdRef: String?
 
     static let regions: [(String, String)] = [
@@ -236,12 +239,35 @@ final class SetupModel {
         }
     }
 
-    /// For people who already ran setup.sh: paste the dashboard (or any) connector address.
+    /// Someone who runs a Brain Server gave the user a name and password: sign in, keep the four addresses.
+    func signInToServer() async {
+        guard !busy else { return }
+        busy = true; error = nil
+        defer { busy = false }
+        guard let server = BrainServer.address(serverAddress) else {
+            error = "Type the server's address, like mybrain.example.com."
+            return
+        }
+        do {
+            let s = try await BrainServer.signIn(server, name: serverName, password: serverPassword)
+            BrainServer.save(s.connectors)
+            guard Keychain.get("connector-dashboard") == s.connectors["dashboard"] else {
+                throw SetupError("Couldn't save your addresses in the Keychain. Quit Brain, open it again, and sign in once more.")
+            }
+            serverPassword = ""
+            stage = .claude
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    /// For people who already ran setup.sh, or use a Brain Server: paste the dashboard (or any) connector address.
     func useExisting() async {
         busy = true; error = nil
         defer { busy = false }
         let url = existingAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard url.wholeMatch(of: /https:\/\/[a-z0-9]+\.supabase\.co\/functions\/v1\/brain\/[A-Za-z0-9_-]{20,}\/mcp/) != nil else {
+        guard url.wholeMatch(of: /https:\/\/[a-z0-9]+\.supabase\.co\/functions\/v1\/brain\/[A-Za-z0-9_-]{20,}\/mcp/) != nil
+                || BrainServer.isServer(url) else {
             error = "Paste a connector address: it starts with https:// and ends with /mcp."
             return
         }
@@ -276,6 +302,10 @@ final class SetupModel {
     }
 
     nonisolated private static func connectClaudeCodeNow() -> String? {
+        #if DEBUG
+        // Test runs must never change the real Claude Code's settings.
+        if TestStore.on { return "Test run: Claude Code was left alone." }
+        #endif
         guard let exe = ClaudeEngine.claudeCodePath(), let url = Keychain.get("connector-claude") else {
             return "Claude Code isn't installed on this Mac."
         }

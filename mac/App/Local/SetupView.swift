@@ -1,12 +1,14 @@
 // The first thing a new user sees: set up a Brain on this Mac (no server), use a Brain made with
-// setup.sh, or connect to a Brain dashboard website.
+// setup.sh, sign in to a Brain Server someone runs, or connect to a Brain dashboard website.
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct WelcomeView: View {
     @Environment(AppModel.self) private var model
-    @State private var setup = SetupModel()
+    @State private var setup: SetupModel
     @State private var website = false
+
+    init(setup: SetupModel? = nil) { _setup = State(initialValue: setup ?? SetupModel()) }
 
     var body: some View {
         ZStack {
@@ -30,6 +32,7 @@ struct WelcomeView: View {
             case .project: ProjectStep(setup: setup)
             case .running: RunningStep(setup: setup)
             case .existing: ExistingStep(setup: setup)
+            case .server: ServerStep(setup: setup)
             case .claude: ClaudeStep(next: { setup.stage = .done })
             case .done: DoneStep(finish: { model.finishLocalSetup() })
             }
@@ -58,6 +61,8 @@ struct WelcomeView: View {
                          prominent: true) { setup.stage = .token }
             ChoiceButton(icon: "link", title: "Use a Brain I Already Have",
                          detail: "You ran setup.sh before. Paste one of its connector addresses.") { setup.stage = .existing }
+            ChoiceButton(icon: "server.rack", title: "Use a Brain Server",
+                         detail: "Someone who runs a Brain server gave you a name and password.") { setup.stage = .server }
             ChoiceButton(icon: "globe", title: "Connect to My Brain Website",
                          detail: "Your Brain dashboard runs on a server. Sign in with its password.") { website = true }
         }
@@ -89,7 +94,7 @@ private struct ChoiceButton: View {
     }
 }
 
-private struct StepHeader: View {
+struct StepHeader: View {
     var title: String, detail: String
     var back: (() -> Void)?
     var body: some View {
@@ -103,7 +108,7 @@ private struct StepHeader: View {
     }
 }
 
-private struct ErrorText: View {
+struct ErrorText: View {
     var text: String?
     var body: some View {
         if let text {
@@ -234,7 +239,7 @@ private struct ExistingStep: View {
     @Bindable var setup: SetupModel
     var body: some View {
         StepHeader(title: "Use a Brain You Have",
-                   detail: "Paste a connector address from my-connectors.txt (the \"dashboard\" one is best). Brain keeps it in your Keychain.",
+                   detail: "Paste a connector address from my-connectors.txt (the \"dashboard\" one is best), or one from a Brain Server. Brain keeps it in your Keychain.",
                    back: { setup.stage = .welcome })
         SecureField("https://….supabase.co/functions/v1/brain/…/mcp", text: $setup.existingAddress)
             .textFieldStyle(.roundedBorder).controlSize(.large)
@@ -245,6 +250,57 @@ private struct ExistingStep: View {
             Button(setup.busy ? "Checking…" : "Continue") { Task { await setup.useExisting() } }
                 .buttonStyle(.glassProminent).controlSize(.large)
                 .disabled(setup.existingAddress.isEmpty || setup.busy)
+                .keyboardShortcut(.defaultAction)
+        }
+    }
+}
+
+// MARK: - Brain Server
+
+/// The server's address, your name and your password: setup and Move to My Server both ask for these.
+struct ServerFields: View {
+    @Binding var address: String
+    @Binding var name: String
+    @Binding var password: String
+    var disabled = false
+    var submit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("Server address, like mybrain.example.com", text: $address)
+                .textFieldStyle(.roundedBorder).controlSize(.large).textContentType(.URL).autocorrectionDisabled()
+            TextField("Your name", text: $name)
+                .textFieldStyle(.roundedBorder).controlSize(.large).autocorrectionDisabled()
+            SecureField("Password, like abcde-fghjk-mnpqr-stuvw", text: $password)
+                .textFieldStyle(.roundedBorder).controlSize(.large)
+                .onSubmit(submit)
+            Label("The person who runs this server can see what's in your Brain.", systemImage: "eye")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .disabled(disabled)
+    }
+
+    static func ready(_ address: String, _ name: String, _ password: String) -> Bool {
+        ![address, name, password].contains { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+}
+
+struct ServerStep: View {
+    @Bindable var setup: SetupModel
+    private var ready: Bool { ServerFields.ready(setup.serverAddress, setup.serverName, setup.serverPassword) && !setup.busy }
+
+    var body: some View {
+        StepHeader(title: "Sign In to a Brain Server",
+                   detail: "Type the server's address and the name and password you were given. Brain keeps your connector addresses in your Keychain.",
+                   back: { setup.error = nil; setup.stage = .welcome })
+        ServerFields(address: $setup.serverAddress, name: $setup.serverName, password: $setup.serverPassword,
+                     disabled: setup.busy) { if ready { Task { await setup.signInToServer() } } }
+        ErrorText(text: setup.error)
+        HStack {
+            Spacer()
+            Button(setup.busy ? "Signing In…" : "Sign In") { Task { await setup.signInToServer() } }
+                .buttonStyle(.glassProminent).controlSize(.large)
+                .disabled(!ready)
                 .keyboardShortcut(.defaultAction)
         }
     }
@@ -351,7 +407,8 @@ struct ConnectorAddresses: View {
 }
 
 /// Perplexity takes a plugin zip (the skill plus the connector), or the plain address as an MCP connector.
-private struct PerplexityRow: View {
+/// On Supabase, Brains set up before Perplexity was added make a key here; a Brain Server always has one.
+struct PerplexityRow: View {
     @Binding var copied: String?
     @Environment(\.openURL) private var openURL
     @State private var address = PerplexityPlugin.address
@@ -359,15 +416,18 @@ private struct PerplexityRow: View {
     @State private var asking = false
     @State private var token = ""
     @State private var busy = false
+    private let onServer = BrainServer.inUse
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Perplexity").font(.headline)
-                    Text(note ?? (address == nil
-                        ? "Make a key for Perplexity first. You'll need a Supabase access token once."
-                        : "Save the plugin, then upload it in Perplexity: Plugins > Add custom > Upload plugin or skill."))
+                    Text(note ?? (address != nil
+                        ? "Save the plugin, then upload it in Perplexity: Plugins > Add custom > Upload plugin or skill."
+                        : onServer
+                        ? "This Mac has no Perplexity address. Sign out of your server in Settings, then sign in again to get one."
+                        : "Make a key for Perplexity first. You'll need a Supabase access token once."))
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
@@ -377,7 +437,7 @@ private struct PerplexityRow: View {
                         copyConcealed(address)
                         copied = "perplexity"
                     }
-                } else if !asking {
+                } else if !asking && !onServer {
                     Button("Make a Key…") { asking = true; note = nil }
                 }
             }

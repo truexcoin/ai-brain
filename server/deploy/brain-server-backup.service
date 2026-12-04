@@ -1,0 +1,42 @@
+# Brain Server backup: consistent copies of admin.db and brains/*.db into
+# /var/backups/brain-server/<date-time>/, keeping 14 days. Started nightly by
+# brain-server-backup.timer, and by deploy-server.sh before it replaces the code.
+[Unit]
+Description=Brain Server backup
+
+[Service]
+Type=oneshot
+User=brain-server
+Group=brain-server
+WorkingDirectory=/opt/brain-server
+EnvironmentFile=/etc/brain-server.env
+ExecStart=/bin/sh /opt/brain-server/deploy/backup.sh
+UMask=0077
+Nice=10
+
+# Same hardening as brain-server.service. The databases are in WAL mode, so even a read-only
+# open needs to write the -shm file: the data dir is writable here too.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/brain-server /var/backups/brain-server
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM

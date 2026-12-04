@@ -68,6 +68,15 @@ and ChatGPT. Ask, Tidy and Suggest Tasks use your own Claude Code (and your Clau
 installed and signed in, or an Anthropic API key. To build it yourself instead, see
 [`mac/README.md`](mac/README.md).
 
+## Or use someone's Brain Server
+
+A **Brain Server** keeps Brains on your own computer instead of Supabase: one private Brain per
+person, invite-only. Whoever runs it adds people in its admin dashboard (passkey sign-in), and each
+person gets a name and password to type into the Mac app under **Use a Brain Server**. Already on
+Supabase? **Settings > Move to My Server** copies every memory and to-do across, keeping their
+numbers, and leaves Supabase as it was. The person who runs a server can see what's in the Brains on
+it. To run one, see [`server/README.md`](server/README.md).
+
 ## Set it up by hand
 
 This takes about 15 minutes. Supabase's free plan is enough.

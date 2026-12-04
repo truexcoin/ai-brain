@@ -58,12 +58,14 @@ enum Brain {
         get {
             #if DEBUG
             if ProcessInfo.processInfo.environment["BRAIN_TEST_CONNECTOR"] != nil { return true }
+            if ProcessInfo.processInfo.environment["BRAIN_TEST_KEYCHAIN"] != nil { return true }
             #endif
             return UserDefaults(suiteName: group)?.string(forKey: "mode") == "local"
         }
         set {
             #if DEBUG
             if ProcessInfo.processInfo.environment["BRAIN_TEST_CONNECTOR"] != nil { return }
+            if ProcessInfo.processInfo.environment["BRAIN_TEST_KEYCHAIN"] != nil { return }
             #endif
             UserDefaults(suiteName: group)?.set(newValue ? "local" : "remote", forKey: "mode")
         }
@@ -241,7 +243,15 @@ struct BrainAPI: Sendable {
 // MARK: - Files shared through the app group
 
 enum Shared {
-    private static func url(_ name: String) -> URL? { Brain.container?.appending(path: name) }
+    private static func url(_ name: String) -> URL? {
+        #if DEBUG
+        // Test runs with an in-memory Keychain leave the real widget's files alone too.
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_KEYCHAIN"] != nil {
+            return FileManager.default.temporaryDirectory.appending(path: "brain-test-shared/\(name)")
+        }
+        #endif
+        return Brain.container?.appending(path: name)
+    }
 
     /// The widget's own read-only key (it can read widget data and tick tasks, nothing else).
     static var widgetToken: String? {

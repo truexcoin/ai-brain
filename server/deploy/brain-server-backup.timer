@@ -1,0 +1,12 @@
+# Runs brain-server-backup.service every night. Persistent: a run missed while the container was
+# off happens at the next boot.
+[Unit]
+Description=Nightly Brain Server backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

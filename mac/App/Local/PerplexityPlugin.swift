@@ -4,7 +4,8 @@
 //
 // The zip holds a connector key, so it is readable only by the user, and the folder it's built in is
 // deleted straight away. Brains set up before Perplexity was added have no "perplexity" key: makeKey
-// adds one with a Supabase access token that is used once and never saved.
+// adds one with a Supabase access token that is used once and never saved. A Brain Server gives every
+// sign-in a "perplexity" address, so there it's never needed.
 import CryptoKit
 import Foundation
 
@@ -54,6 +55,11 @@ enum PerplexityPlugin {
 
     /// Adds a "perplexity" key to this Brain and saves its address, only once Supabase has it.
     @MainActor static func makeKey(token: String) async throws -> String {
+        // A Brain Server hands out a Perplexity address at sign-in: nothing to make.
+        if BrainServer.inUse {
+            if let address { return address }
+            throw SetupError("Your server gives Perplexity its own address when you sign in. Sign out of the server in Settings, then sign in again.")
+        }
         guard let dashboard = Keychain.get("connector-dashboard"),
               let m = dashboard.firstMatch(of: /^https:\/\/([a-z0-9]+)\.supabase\.co\/functions\/v1\/brain\//) else {
             throw SetupError("This Mac doesn't have your Brain's address. Sign in again, then try once more.")

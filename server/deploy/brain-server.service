@@ -1,0 +1,62 @@
+# Brain Server (mybrain.truexsystems.com), in container 306 "brain-server".
+# Installed to /etc/systemd/system/ by deploy/setup-container.sh, and again by deploy-server.sh
+# whenever this file changes. Listens on 127.0.0.1:4800 only; the Cloudflare Tunnel is the way in.
+[Unit]
+Description=Brain Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=brain-server
+Group=brain-server
+WorkingDirectory=/opt/brain-server
+# PUBLIC_URL, DATA_DIR, MODEL_DIR, BACKUP_DIR, PORT. Mode 600, read by systemd as root.
+EnvironmentFile=/etc/brain-server.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node src/main.ts
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Hardening.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+# The only place it writes: admin.db, brains/*.db (WAL, so -wal and -shm files too) and the model.
+# It reads BACKUP_DIR (the dashboard shows the newest backup's time) but never writes it, so that
+# stays read-only here; brain-server-backup.service is the one that writes there.
+ReadWritePaths=/var/lib/brain-server
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+# Deliberately not set:
+# - MemoryDenyWriteExecute: V8, Node's own JIT, writes machine code and then makes it executable,
+#   which this option forbids, so Node itself would crash. (onnxruntime's CPU kernels are
+#   precompiled and don't need it, but Node alone rules it out.)
+# - ProcSubset=pid: onnxruntime sizes its thread pool from /proc/cpuinfo and /sys, and Node's
+#   os.cpus() reads /proc/cpuinfo and /proc/stat.
+# - PrivateUsers: nested user namespaces are unreliable in an unprivileged LXC container.
+# - IPAddressDeny: needs BPF cgroup support, which an unprivileged LXC container lacks (systemd
+#   would silently skip it).
+
+[Install]
+WantedBy=multi-user.target

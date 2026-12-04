@@ -189,6 +189,7 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
     @State private var atLogin = SMAppService.mainApp.status == .enabled
+    @State private var connectors = 0     // bumped when this Mac's connector addresses change
 
     var body: some View {
         Form {
@@ -204,9 +205,17 @@ struct SettingsView: View {
                 }
             }
             if Brain.isLocal && model.connected {
+                let onServer = BrainServer.inUse
                 SwiftUI.Section("Your Brain") {
-                    LabeledContent("Runs on") { Text("This Mac and your Supabase project").foregroundStyle(.secondary) }
-                    ConnectorAddresses()
+                    LabeledContent("Runs on") {
+                        Text(onServer ? "This Mac and a Brain Server" : "This Mac and your Supabase project").foregroundStyle(.secondary)
+                    }
+                    ConnectorAddresses().id(connectors)
+                }
+                if onServer {
+                    SwiftUI.Section("Your Server") { YourServerRows { connectors += 1 } }
+                } else {
+                    SwiftUI.Section("Move to My Server") { MoveToServerRows { connectors += 1 } }
                 }
                 SwiftUI.Section("Claude for Ask, Tidy and Suggest Tasks") { ClaudeChoice() }
                 SwiftUI.Section {
@@ -216,9 +225,11 @@ struct SettingsView: View {
                         }
                     Text("Keeps the widget and menu bar up to date. On this Mac, Brain is the server.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("Disconnect This Mac", role: .destructive) { Task { await model.signOut() } }
-                    Text("Forgets the connector addresses on this Mac. Your memories and connectors keep working; copy the addresses first if you need them.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if !onServer {   // on a server, Your Server has Sign Out of This Server instead
+                        Button("Disconnect This Mac", role: .destructive) { Task { await model.signOut() } }
+                        Text("Forgets the connector addresses on this Mac. Your memories and connectors keep working; copy the addresses first if you need them.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             } else {
                 LabeledContent("Brain") { Text(Brain.server.host() ?? "").foregroundStyle(.secondary) }

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex">
+  <title>Brain Server</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="admin.css">
+  <script src="webauthn.js" defer></script>
+  <script src="admin.js" defer></script>
+</head>
+<body>
+  <main id="gate" class="gate" hidden>
+    <img src="icon.svg" alt="" class="gate__icon" width="56" height="56">
+    <h1>Brain Server</h1>
+    <p id="gate-text" class="muted">Sign in with your passkey to manage who can use this server.</p>
+    <button id="gate-button" class="btn btn--primary" type="button">Sign In with Passkey</button>
+    <p id="gate-error" class="error" role="alert" hidden></p>
+  </main>
+
+  <main id="app" class="app" hidden>
+    <header class="top">
+      <div>
+        <h1>Brain Server</h1>
+        <p id="server" class="muted"></p>
+      </div>
+      <button id="signout" class="btn" type="button">Sign Out</button>
+    </header>
+
+    <section class="card" aria-labelledby="add-title">
+      <h2 id="add-title">Add a Person</h2>
+      <p class="muted">They get their own private Brain and a password to sign in from the Brain app. Only people on this list can use the server.</p>
+      <form id="add" class="add" autocomplete="off">
+        <label for="add-name" class="visually-hidden">Name</label>
+        <input id="add-name" name="name" type="text" maxlength="40" placeholder="Their name" required>
+        <button class="btn btn--primary" type="submit">Add Person</button>
+      </form>
+      <p id="add-error" class="error" role="alert" hidden></p>
+    </section>
+
+    <section id="reveal" class="card card--reveal" aria-live="polite" hidden>
+      <h2 id="reveal-title"></h2>
+      <p class="muted">This password is shown only once. If it gets lost, make a new one.</p>
+      <pre id="reveal-text" class="reveal"></pre>
+      <div class="row">
+        <button id="reveal-copy" class="btn btn--primary" type="button">Copy Sign-In Details</button>
+        <button id="reveal-done" class="btn" type="button">Done</button>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="people-title">
+      <h2 id="people-title">People</h2>
+      <p id="people-empty" class="muted" hidden>No one yet. Add someone's name above to make their password.</p>
+      <ul id="people" class="people"></ul>
+    </section>
+
+    <section class="card" aria-labelledby="log-title">
+      <h2 id="log-title">Recent Sign-Ins</h2>
+      <p id="log-empty" class="muted" hidden>No sign-ins yet.</p>
+      <ul id="log" class="log"></ul>
+    </section>
+
+    <section class="card" aria-labelledby="server-title">
+      <h2 id="server-title">Server</h2>
+      <dl id="facts" class="facts"></dl>
+      <p class="muted small">You can't see anyone's memories here, and nothing on this page can open them.</p>
+    </section>
+    <p id="error" class="error error--float" role="alert" hidden></p>
+  </main>
+
+  <template id="person-tpl">
+    <li class="person">
+      <div class="person__head">
+        <span class="person__name"></span>
+        <span class="chip" hidden>Paused</span>
+      </div>
+      <p class="person__meta muted"></p>
+      <div class="person__actions row">
+        <button class="btn btn--small" data-act="password" type="button">New Password</button>
+        <button class="btn btn--small" data-act="pause" type="button">Pause</button>
+        <button class="btn btn--small" data-act="signout" type="button">Sign Out Everywhere</button>
+        <button class="btn btn--small btn--danger" data-act="remove" type="button">Remove</button>
+      </div>
+      <form class="confirm" hidden>
+        <label class="muted small"></label>
+        <div class="row">
+          <input type="text" autocomplete="off" required>
+          <button class="btn btn--small btn--danger" type="submit">Remove and Delete Their Brain</button>
+          <button class="btn btn--small" data-act="cancel" type="button">Cancel</button>
+        </div>
+      </form>
+    </li>
+  </template>
+</body>
+</html>

@@ -24,5 +24,30 @@
 /mac/build/
 /mac/Brain.xcodeproj/
 /mac/**/xcuserdata/
+# Brain Server: only its source, tests and deploy files. A local DATA_DIR, a downloaded model or
+# node_modules inside server/ stays out. (deploy-server.sh, like deploy-dashboard.sh, names the
+# home server, so it isn't committed either.)
+!/server/
+/server/*
+!/server/package.json
+!/server/package-lock.json
+!/server/tsconfig.json
+!/server/README.md
+!/server/src/
+!/server/admin/
+!/server/scripts/
+!/server/test/
+!/server/deploy/
 .DS_Store
 __pycache__/
+node_modules/
+# Never a database, its WAL files, a model or an env file, wherever it is.
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.onnx
+.env
+*.env
