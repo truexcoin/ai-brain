@@ -27,6 +27,8 @@ const MATCH_THRESHOLD = 0.85
 const MATCH_SPREAD = 0.05 // only keep results within this distance of the best match
 const DUPLICATE_THRESHOLD = 0.985
 // How long the core a no-query recall returns may be (about 1,500 tokens).
+// How long a no-query recall may be when the user chose to start every chat with everything.
+const EVERYTHING_CHARS = 80000
 const CORE_CHARS = 6000
 // The dashboard's map joins each memory to its closest neighbours at or above this.
 const LINK_THRESHOLD = 0.86
@@ -48,7 +50,7 @@ async function backfillEmbeddings() {
 
 const INSTRUCTIONS = `This connector is the user's personal long-term memory, shared by all of their AI assistants (Claude, ChatGPT and others). What one assistant saves, the others can read.
 
-- At the start of each conversation, call recall with no query. It returns the user's core profile and a list of TOPICS with counts. Follow the preferences in the core.
+- At the start of each conversation, call recall with no query. It returns the user's core profile (or everything they've saved, if they chose that) and a list of TOPICS with counts. Follow the preferences in it.
 - The core is small on purpose. Whenever knowing more about the user would improve your answer, call recall with a topic from TOPICS or a few keywords. If recall says nothing matches, say you don't know rather than guessing.
 - A memory marked as an insight is a reflection the user agreed with, not a checked fact.
 - Save how the user wants you to respond under category "preference", and who they are (name, location, school, personality) under "identity". For anything else, reuse a topic name from TOPICS when one fits rather than making up a new one.
@@ -107,6 +109,30 @@ function coreProfile(candidates: Memory[], topics: { category: string; n: number
     'The core is small on purpose. When the conversation needs more, call recall with a topic from TOPICS or a few keywords.'
 }
 
+/**
+ * A no-query recall when the user chose to start every chat with everything: every memory (pinned,
+ * then identity and preference, oldest first, then the rest, newest first) up to EVERYTHING_CHARS.
+ */
+function everythingProfile(all: Memory[], topics: { category: string; n: number }[]): string {
+  if (topics.length === 0) return 'The memory is empty. Nothing has been saved about the user yet.'
+  const lines: string[] = []
+  let used = 0
+  for (const m of all) {
+    const line = formatMemory(m)
+    const add = line.length + (lines.length > 0 ? 1 : 0)
+    if (used + add > EVERYTHING_CHARS) break
+    lines.push(line)
+    used += add
+  }
+  const left = all.length - lines.length
+  const leftOut = left > 0
+    ? `\n${left} more ${left === 1 ? 'memory was' : 'memories were'} left out to stay within size limits. Search by topic or keywords to find ${left === 1 ? 'it' : 'them'}.`
+    : ''
+  return `EVERYTHING IN THE BRAIN (${all.length} ${all.length === 1 ? 'memory' : 'memories'}):\n${lines.join('\n')}${leftOut}\n\n` +
+    `${topicLine(topics)}\n\n` +
+    'This is everything the user has saved. Search with recall when you need to check something.'
+}
+
 /** A topic an AI gave, made safe to list back to every AI: letters, digits, spaces, _ and - only. */
 function cleanTopic(c: string | undefined): string | undefined {
   const t = (c ?? '').toLowerCase().replace(/[^\p{L}\p{N} _-]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
@@ -123,6 +149,12 @@ function topicLine(topics: { category: string; n: number }[]): string {
 
 function noMatch(q: string): string {
   return `Nothing in the Brain matches "${q}". Say you don't know rather than guessing.`
+}
+
+/** What a no-query recall starts every chat with: the user's core, or everything they've saved. */
+async function startSetting(): Promise<'core' | 'everything'> {
+  const [row] = await sql<{ v: string }[]>`select v from brain_settings where k = 'start'`
+  return row?.v === 'everything' ? 'everything' : 'core'
 }
 
 function text(t: string) {
@@ -310,9 +342,9 @@ function buildServer(): McpServer {
     {
       title: 'Recall memories',
       description:
-        "Search the user's shared long-term memory. At the start of every conversation, call this with NO query: that returns the user's core profile (the memories the user pinned, or else who they are and how they want you to respond) and a list of TOPICS with counts. The core is small on purpose, so when the conversation needs more, call this again with a topic from TOPICS or a few keywords (e.g. 'tennis results', 'GTI turbo'). A search lists only memories that match; when nothing does, it says so.",
+        "Search the user's shared long-term memory. At the start of every conversation, call this with NO query: that returns the user's core profile (the memories the user pinned, or else who they are and how they want you to respond; or every memory, if the user chose that) and a list of TOPICS with counts. The core is small on purpose, so when the conversation needs more, call this again with a topic from TOPICS or a few keywords (e.g. 'tennis results', 'GTI turbo'). A search lists only memories that match; when nothing does, it says so.",
       inputSchema: {
-        query: z.string().max(200).optional().describe('A topic or a few keywords. Empty = the core profile and the list of topics.'),
+        query: z.string().max(200).optional().describe('A topic or a few keywords. Empty = the core profile (or everything, if the user chose that) and the list of topics.'),
         limit: z.number().int().min(1).max(100).optional().describe('Max results for a search (default 30).'),
       },
       annotations: { readOnlyHint: true },
@@ -326,15 +358,22 @@ function buildServer(): McpServer {
         const rows = await searchMemories(q, n)
         return text(rows.length > 0 ? formatMemories(rows) : noMatch(q))
       }
-      // No query: the small core the user chose, then the topics to search by.
+      // No query: everything, if the user chose that; else the small core they chose. Then the topics.
+      const topics = await sql<{ category: string; n: number }[]>`
+        select category, count(*)::int as n from memories group by category order by n desc, category collate "C"`
+      if ((await startSetting()) === 'everything') {
+        const all = await sql<Memory[]>`
+          select ${MEMORY_COLS} from memories
+          order by case when pinned then 0 when category = 'identity' then 1 when category = 'preference' then 2 else 3 end,
+            case when pinned or category in ('identity', 'preference') then created_at end, created_at desc, id`
+        return text(everythingProfile(all, topics))
+      }
       const pinned = await sql<Memory[]>`
         select ${MEMORY_COLS} from memories where pinned and category <> 'insight'
         order by created_at, id`
       const core = pinned.length > 0 ? pinned : await sql<Memory[]>`
         select ${MEMORY_COLS} from memories where category in ('identity', 'preference')
         order by case category when 'identity' then 0 else 1 end, created_at, id`
-      const topics = await sql<{ category: string; n: number }[]>`
-        select category, count(*)::int as n from memories group by category order by n desc, category collate "C"`
       return text(coreProfile(core, topics))
     },
   )
@@ -614,6 +653,7 @@ app.all('/:key/mcp', requireKey, async (c) => {
 })
 
 // Dashboard API. Plain JSON; no CORS headers, because only the local dashboard server calls it.
+const settingsSchema = z.object({ start: z.enum(['core', 'everything']) }).strict()
 const categorySchema = z.string().trim().min(1).max(40).regex(/^[\p{L}\p{N} _-]+$/u)
 const createSchema = z.object({ content: z.string().trim().min(1).max(2000), category: categorySchema.optional() })
 const patchSchema = z
@@ -628,6 +668,16 @@ async function readJson(c: Context): Promise<unknown> {
     return null
   }
 }
+
+// What a no-query recall starts every chat with. Only the user's apps can change it, never an AI.
+app.get('/:key/api/settings', requireKey, async (c) => c.json({ start: await startSetting() }))
+app.patch('/:key/api/settings', requireKey, async (c) => {
+  const body = settingsSchema.safeParse(await readJson(c))
+  if (!body.success) return c.json({ error: 'invalid', message: 'Choose "core" or "everything".' }, 400)
+  await sql`insert into brain_settings (k, v) values ('start', ${body.data.start})
+    on conflict (k) do update set v = excluded.v`
+  return c.json({ start: await startSetting() })
+})
 
 app.get('/:key/api/memories', requireKey, async (c) => c.json(await mapOfMemories()))
 

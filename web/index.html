@@ -111,7 +111,7 @@
         </label>
       </div>
       <div class="core" id="core" hidden>
-        <p class="core__lead">Pinned memories are what every AI sees at the start of a chat. Keep it to what you'd want any AI to know.</p>
+        <p class="core__lead" id="core-lead">Pinned memories are what every AI sees at the start of a chat. Keep it to what you'd want any AI to know.</p>
         <p class="core__size"><span class="meter core__meter" id="core-meter" aria-hidden="true"><i></i></span><span id="core-size"></span></p>
         <p class="core__note" id="core-note" hidden></p>
       </div>
@@ -313,6 +313,22 @@
             </div>
           </li>
         </ol>
+      </section>
+
+      <section class="set" id="set-start-sec" aria-labelledby="set-start-title" hidden>
+        <h3 class="set__title" id="set-start-title">Start every chat with</h3>
+        <div class="choices" role="radiogroup" aria-labelledby="set-start-title">
+          <label class="choice">
+            <input class="choice__input" type="radio" name="set-start" value="core" aria-describedby="set-start-core-sub">
+            <span class="choice__mark" aria-hidden="true"></span>
+            <span class="choice__text"><span class="set__label">Your Core</span><span class="set__sub" id="set-start-core-sub">AIs load the memories you pin (about 1,500 tokens), and search for the rest.</span></span>
+          </label>
+          <label class="choice">
+            <input class="choice__input" type="radio" name="set-start" value="everything" aria-describedby="set-start-all-sub">
+            <span class="choice__mark" aria-hidden="true"></span>
+            <span class="choice__text"><span class="set__label">Everything</span><span class="set__sub" id="set-start-all-sub">AIs load every memory at the start of each chat. They know the most, and each chat uses more of the AI's space.</span></span>
+          </label>
+        </div>
       </section>
 
       <section class="set" id="set-autotidy-sec" aria-labelledby="set-autotidy-title" hidden>

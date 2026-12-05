@@ -356,6 +356,7 @@ class Demo:
         self.lock = threading.Lock()
         self.rows: dict[int, dict] = {}
         self.next_id = 1
+        self.start = "core"   # Start every chat with: "core" or "everything", in memory like the rest
         today = datetime.now(timezone.utc).date()
         self.tasks: list[dict] = []
         self.next_task = 0
@@ -375,6 +376,19 @@ class Demo:
             r["pinned"] = r["content"] in self.PINNED
 
     PINNED = {"Alex goes by Lex with friends.", "Alex wants short, direct answers first, details after."}
+    STARTS = ("core", "everything")
+
+    def settings(self) -> dict:
+        """What a no-query recall starts every chat with, like the connector's GET /api/settings."""
+        return {"start": self.start}
+
+    def set_settings(self, body) -> tuple[int, dict]:
+        """PATCH /api/settings: {"start": "core"|"everything"} and nothing else, or 400."""
+        if not isinstance(body, dict) or set(body) != {"start"} or body["start"] not in self.STARTS:
+            return 400, {"error": "invalid", "message": 'Choose "core" or "everything".'}
+        with self.lock:
+            self.start = body["start"]
+            return 200, {"start": self.start}
 
     def _insert(self, content: str, category: str, source: str, when: datetime) -> int:
         mid = self.next_id
@@ -1256,7 +1270,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._mirror(parsed.path, body)
         if demo is not None:
             return self._demo(parsed, body)
-        if not parsed.path.startswith(("/api/memories", "/api/search", "/api/tasks")):
+        settings = parsed.path == "/api/settings" and self.command in ("GET", "PATCH")
+        if not (settings or parsed.path.startswith(("/api/memories", "/api/search", "/api/tasks"))):
             return self._send_json(404, {"error": "not found"})
 
         target = BASE + parsed.path + (f"?{parsed.query}" if parsed.query else "")
@@ -1576,6 +1591,11 @@ class Handler(SimpleHTTPRequestHandler):
             payload = {}
         if self.command == "GET" and parsed.path == "/api/memories":
             return self._send_json(200, demo.map())
+        if parsed.path == "/api/settings":
+            if self.command == "GET":
+                return self._send_json(200, demo.settings())
+            if self.command == "PATCH":
+                return self._send_json(*demo.set_settings(payload))
         if self.command == "GET" and parsed.path == "/api/search":
             q = urllib.parse.parse_qs(parsed.query).get("q", [""])[0][:200]
             return self._send_json(200, demo.search(q))

@@ -5,6 +5,16 @@ import Foundation
 import Observation
 import WebKit
 
+/// Start every chat with: the memories the user pins, or every memory.
+enum StartWith: String, Codable, CaseIterable, Sendable {
+    case core, everything
+}
+
+/// GET and PATCH api/settings.
+struct StartSetting: Decodable, Sendable {
+    var start: StartWith
+}
+
 struct Memory: Codable, Identifiable, Hashable, Sendable {
     var id: Int
     var content: String
@@ -262,6 +272,7 @@ final class BrainModel {
         poll = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.load()
+                await self?.loadSettings()
                 try? await Task.sleep(for: .seconds(60))
             }
         }
@@ -271,7 +282,7 @@ final class BrainModel {
         poll?.cancel()
         askTask?.cancel()
         searchTask?.cancel()
-        memories = []; links = []; chat = []; chatID = nil; selected = nil; loaded = false; coreOnly = false
+        memories = []; links = []; chat = []; chatID = nil; selected = nil; loaded = false; coreOnly = false; startWith = nil; startSeq += 1
         chats = ChatHistory.load()      // empty after Disconnect This Mac
         query = ""; results = nil; topic = nil; claudeLeft = nil; asking = false; searching = false
         qRound = nil; qAnswers = [:]; qIndex = 0; qAnswered = 0; qLearned = 0; qRounds = 0
@@ -352,6 +363,36 @@ final class BrainModel {
         _ = try await api.request("PATCH", "api/memories/\(m.id)", body: ["pinned": on])
         await load()
         bridge.reload()
+    }
+
+    // MARK: Start every chat with
+
+    /// What a no-query recall gives every AI. nil until it's known, and for an older connector that
+    /// answers 404: then the setting is hidden.
+    var startWith: StartWith?
+    private var startSeq = 0      // a change made while a read is out wins over that read
+
+    func loadSettings() async {
+        let seq = startSeq
+        do {
+            let s = try await api.decode(StartSetting.self, "GET", "api/settings")
+            if seq == startSeq { startWith = s.start }
+        } catch let e as BrainError where e.isNotFound {
+            if seq == startSeq { startWith = nil }
+        } catch {}   // offline or a hiccup: keep what was showing
+    }
+
+    /// Changes it on the Brain (PATCH api/settings) and shows what the Brain now holds.
+    func setStart(_ s: StartWith) async throws {
+        startSeq += 1
+        let seq = startSeq
+        do {
+            let r = try await api.decode(StartSetting.self, "PATCH", "api/settings", body: ["start": s.rawValue])
+            if seq == startSeq { startWith = r.start }
+        } catch let e as BrainError where e.isNotFound {
+            if seq == startSeq { startWith = nil }
+            throw e
+        }
     }
 
     func memory(_ id: Int?) -> Memory? { id.flatMap { i in memories.first { $0.id == i } } }

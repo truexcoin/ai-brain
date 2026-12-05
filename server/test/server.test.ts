@@ -647,6 +647,27 @@ describe('what an AI sees: a small core, honest search, dated results', () => {
     assert.ok(topics.endsWith(' more'))
     assert.doesNotMatch(topics, /\n/)
   })
+
+  test('start every chat with everything: only the apps can switch it, and recall then lists every memory', async () => {
+    const settings = (init?: object) => s.req(`/b/${key}/api/settings`, init)
+    assert.deepEqual(await (await settings()).json(), { start: 'core' })
+    for (const bad of [{ start: 'all' }, {}, { start: 'everything', x: 1 }]) assert.equal((await settings({ method: 'PATCH', json: bad })).status, 400)
+    assert.equal((await s.req(`/b/${claudeKey}/api/settings`)).status, 404, "an AI's key can't reach it")
+    assert.deepEqual(await (await settings({ method: 'PATCH', json: { start: 'everything' } })).json(), { start: 'everything' })
+    const out = await recall()
+    const total = (brain.db.prepare('select count(*) as n from memories').get() as { n: number }).n
+    assert.ok(out.startsWith(`EVERYTHING IN THE BRAIN (${total} memories):\n`))
+    assert.match(out, /plays tennis/)
+    assert.match(out, /late at night\. .*\(insight: /, 'insights too, tagged')
+    assert.match(out, /\n\nTOPICS: /)
+    assert.ok(out.endsWith('This is everything the user has saved. Search with recall when you need to check something.'))
+    const firstLine = out.split('\n')[1]
+    assert.match(firstLine, /\((identity|preference)\)|^\[\d+\]/)
+    const tools = (await mcp(s, claudeKey, 'tools/list')).body.result.tools as { name: string }[]
+    assert.ok(tools.every((t) => !/setting/i.test(t.name)))
+    await settings({ method: 'PATCH', json: { start: 'core' } })
+    assert.match(await recall(), /^CORE PROFILE:/)
+  })
 })
 
 describe('a Brain file made before pinning', () => {

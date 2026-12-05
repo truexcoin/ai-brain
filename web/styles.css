@@ -728,6 +728,25 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .switch[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
 .switch[aria-checked="true"] span { transform: translateX(20px); }
 
+/* Start every chat with: two radio rows. The native radio stays focusable; the ring beside it is drawn. */
+.choices { display: grid; }
+.choice { position: relative; display: flex; align-items: flex-start; gap: 12px; min-height: var(--tap); padding: 10px 0; border-top: 1px solid var(--line); cursor: pointer; }
+.choice:first-child { border-top: 0; padding-top: 2px; }
+.choice__input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
+.choice__mark {
+  flex: none; position: relative; width: 22px; height: 22px; margin-top: 1px; border: 2px solid var(--ink-3); border-radius: 50%;
+  transition: border-color var(--dur-2);
+}
+.choice__mark::after {
+  content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--accent);
+  transform: scale(0); transition: transform var(--dur-2) var(--ease-spring);
+}
+.choice__input:checked + .choice__mark { border-color: var(--accent); }
+.choice__input:checked + .choice__mark::after { transform: scale(1); }
+.choice__input:focus-visible + .choice__mark { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.choice__text { display: grid; gap: 2px; min-width: 0; }
+.choice__text .set__sub { margin: 0; line-height: 1.45; }
+
 @media (max-width: 860px) {
   .sheet--settings { width: 100%; }
   .set { padding: 14px; }
@@ -735,6 +754,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 }
 @media (prefers-reduced-motion: reduce) {
   .set--import::before { animation: none; }
+  .choice__mark, .choice__mark::after { transition: none; }
 }
 
 /* ============================================================================================

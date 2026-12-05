@@ -91,6 +91,10 @@ function coreSize() {
   return { count: list.length, chars, fit }
 }
 
+// Start every chat with: 'core' or 'everything', from GET /api/settings. null until it's known, and
+// for an older connector that answers 404: then the setting stays hidden.
+let startWith = null
+
 // ---------------------------------------------------------------------------------------------
 // Map
 
@@ -370,11 +374,22 @@ function renderCore() {
   document.querySelector('#tab-memories .panel__title').textContent = state.core ? 'Core' : 'Memories'
   if (!state.core) return
   const { count, chars, fit } = coreSize()
+  const everything = startWith === 'everything'
+  $('core-lead').textContent = everything
+    ? 'You chose Everything in Settings, so AIs load every memory at the start of a chat, not just your Core. Pinned memories come first.'
+    : 'Pinned memories are what every AI sees at the start of a chat. Keep it to what you\'d want any AI to know.'
+  const meter = $('core-meter')
+  if (everything) {
+    // No 6,000-character cap applies, so no meter and no notes about it.
+    $('core-size').textContent = count ? `${count.toLocaleString()} pinned ${count === 1 ? 'memory' : 'memories'}.` : 'Nothing pinned yet.'
+    meter.hidden = true
+    $('core-note').hidden = true
+    return
+  }
   const tokens = Math.round(Math.min(chars, CORE_CHARS) / 4)
   $('core-size').textContent = count
     ? `${chars.toLocaleString()} of ${CORE_CHARS.toLocaleString()} characters, about ${tokens.toLocaleString()} of 1,500 tokens.`
     : 'Nothing pinned yet.'
-  const meter = $('core-meter')
   meter.hidden = !count
   meter.querySelector('i').style.setProperty('--v', String(Math.min(1, chars / CORE_CHARS)))
   meter.classList.toggle('is-over', chars > CORE_CHARS)
@@ -1132,6 +1147,7 @@ function start() {
   $('list').replaceChildren(...Array.from({ length: 6 }, () => Object.assign(document.createElement('li'), { className: 'skeleton' })))
   refreshQuestions()
   refreshMirror()
+  loadStart()
   load().then(fillTopics).then(() => loadAutoTidy()).then(() => { if (tab === 'tidy') showAutoLeft() })
 }
 
@@ -1799,11 +1815,51 @@ $('settings-btn').addEventListener('click', () => {
   $('set-claude').textContent = claudeInfo?.on
     ? (claudeInfo.demo ? 'Demo stand-in (nothing is sent).' : `Connected · ${claudeInfo.left} ${claudeInfo.left === 1 ? 'request' : 'requests'} left today`)
     : 'Not connected. Add an API key on the server to use Ask and Tidy.'
+  loadStart()
   settings.showModal()
 })
 $('settings-close').addEventListener('click', () => settings.close())
 settings.addEventListener('click', (e) => { if (e.target === settings) settings.close() })   // the backdrop
 $('set-sound').addEventListener('click', () => setSound(!sound.on))
+
+// Start every chat with: Your Core or Everything. An older connector answers 404, and then it stays hidden.
+const startRadios = [...document.querySelectorAll('input[name="set-start"]')]
+let startSeq = 0
+
+async function loadStart() {
+  const seq = ++startSeq
+  const r = await api('/settings').catch(() => null)
+  if (seq !== startSeq) return   // a change was made meanwhile; its answer wins
+  if (r?.status === 404) startWith = null
+  else if (r?.ok && ['core', 'everything'].includes(r.data?.start)) startWith = r.data.start
+  renderStart()
+  renderCore()
+}
+
+function renderStart() {
+  $('set-start-sec').hidden = startWith === null
+  for (const input of startRadios) input.checked = input.value === startWith
+}
+
+for (const input of startRadios) {
+  input.addEventListener('change', async () => {
+    if (!input.checked || input.value === startWith) return
+    const seq = ++startSeq
+    const r = await api('/settings', { method: 'PATCH', body: { start: input.value } }).catch(() => null)
+    if (seq !== startSeq) return
+    if (r?.ok && ['core', 'everything'].includes(r.data?.start)) {
+      startWith = r.data.start
+      toast(startWith === 'everything' ? 'New chats start with everything in your Brain.' : 'New chats start with your Core.')
+    } else if (r?.status === 404) {
+      startWith = null
+      toast('Your Brain doesn’t have this setting yet. Update your connector to use it.', { error: true })
+    } else {
+      toast('Couldn’t change how chats start. Check your connection and try again.', { error: true })
+    }
+    renderStart()
+    renderCore()
+  })
+}
 
 function importPrompt() {
   const base = ['identity', 'preference', 'person', 'family', 'project', 'goal', 'school', 'work', 'hobby', 'health']

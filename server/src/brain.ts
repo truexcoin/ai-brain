@@ -16,6 +16,8 @@ export const LINKS_PER_MEMORY = 2
 export const MAX_MEMORIES = 5000
 /** How long the core a no-query recall returns may be (about 1,500 tokens). */
 export const CORE_CHARS = 6000
+/** How long a no-query recall may be when the user chose to start every chat with everything. */
+export const EVERYTHING_CHARS = 80000
 
 export type Memory = { id: number; content: string; category: string; source: string; created_at: string; updated_at: string; pinned: boolean }
 export type Scored = Memory & { similarity: number }
@@ -252,6 +254,23 @@ export class Brain {
   profileCore(): Memory[] {
     return (this.db.prepare(`select ${COLS} from memories where category in ('identity', 'preference')
       order by case category when 'identity' then 0 else 1 end, created_at, id`).all() as Raw[]).map(toMemory)
+  }
+
+  /** Every memory, in the order a "start with everything" recall lists them. */
+  everything(): Memory[] {
+    return (this.db.prepare(`select ${COLS} from memories
+      order by case when pinned then 0 when category = 'identity' then 1 when category = 'preference' then 2 else 3 end,
+        case when pinned or category in ('identity', 'preference') then created_at end, created_at desc, id`).all() as Raw[]).map(toMemory)
+  }
+
+  /** What a no-query recall starts every chat with: the user's core, or everything they've saved. */
+  start(): 'core' | 'everything' {
+    const row = this.db.prepare("select v from meta where k = 'start'").get() as { v: string } | undefined
+    return row?.v === 'everything' ? 'everything' : 'core'
+  }
+
+  setStart(v: 'core' | 'everything') {
+    this.db.prepare("insert into meta (k, v) values ('start', ?) on conflict (k) do update set v = excluded.v").run(v)
   }
 
   /** Each category and how many memories it holds, biggest first. */

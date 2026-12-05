@@ -2,12 +2,12 @@
 // sees exactly the same connector whichever kind of Brain it's talking to.
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
-import { CORE_CHARS, MAX_MEMORIES } from './brain.ts'
+import { CORE_CHARS, EVERYTHING_CHARS, MAX_MEMORIES } from './brain.ts'
 import type { Brain, Memory, Task } from './brain.ts'
 
 export const INSTRUCTIONS = `This connector is the user's personal long-term memory, shared by all of their AI assistants (Claude, ChatGPT and others). What one assistant saves, the others can read.
 
-- At the start of each conversation, call recall with no query. It returns the user's core profile and a list of TOPICS with counts. Follow the preferences in the core.
+- At the start of each conversation, call recall with no query. It returns the user's core profile (or everything they've saved, if they chose that) and a list of TOPICS with counts. Follow the preferences in it.
 - The core is small on purpose. Whenever knowing more about the user would improve your answer, call recall with a topic from TOPICS or a few keywords. If recall says nothing matches, say you don't know rather than guessing.
 - A memory marked as an insight is a reflection the user agreed with, not a checked fact.
 - Save how the user wants you to respond under category "preference", and who they are (name, location, school, personality) under "identity". For anything else, reuse a topic name from TOPICS when one fits rather than making up a new one.
@@ -54,6 +54,30 @@ function coreProfile(candidates: Memory[], topics: { category: string; n: number
     'The core is small on purpose. When the conversation needs more, call recall with a topic from TOPICS or a few keywords.'
 }
 
+/**
+ * A no-query recall when the user chose to start every chat with everything: every memory (pinned,
+ * then identity and preference, oldest first, then the rest, newest first) up to EVERYTHING_CHARS.
+ */
+function everythingProfile(all: Memory[], topics: { category: string; n: number }[]): string {
+  if (topics.length === 0) return 'The memory is empty. Nothing has been saved about the user yet.'
+  const lines: string[] = []
+  let used = 0
+  for (const m of all) {
+    const line = formatMemory(m)
+    const add = line.length + (lines.length > 0 ? 1 : 0)
+    if (used + add > EVERYTHING_CHARS) break
+    lines.push(line)
+    used += add
+  }
+  const left = all.length - lines.length
+  const leftOut = left > 0
+    ? `\n${left} more ${left === 1 ? 'memory was' : 'memories were'} left out to stay within size limits. Search by topic or keywords to find ${left === 1 ? 'it' : 'them'}.`
+    : ''
+  return `EVERYTHING IN THE BRAIN (${all.length} ${all.length === 1 ? 'memory' : 'memories'}):\n${lines.join('\n')}${leftOut}\n\n` +
+    `${topicLine(topics)}\n\n` +
+    'This is everything the user has saved. Search with recall when you need to check something.'
+}
+
 /** A topic an AI gave, made safe to list back to every AI: letters, digits, spaces, _ and - only. */
 function cleanTopic(c: string | undefined): string | undefined {
   const t = (c ?? '').toLowerCase().replace(/[^\p{L}\p{N} _-]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
@@ -96,9 +120,9 @@ export function buildServer(brain: Brain): McpServer {
     {
       title: 'Recall memories',
       description:
-        "Search the user's shared long-term memory. At the start of every conversation, call this with NO query: that returns the user's core profile (the memories the user pinned, or else who they are and how they want you to respond) and a list of TOPICS with counts. The core is small on purpose, so when the conversation needs more, call this again with a topic from TOPICS or a few keywords (e.g. 'tennis results', 'GTI turbo'). A search lists only memories that match; when nothing does, it says so.",
+        "Search the user's shared long-term memory. At the start of every conversation, call this with NO query: that returns the user's core profile (the memories the user pinned, or else who they are and how they want you to respond; or every memory, if the user chose that) and a list of TOPICS with counts. The core is small on purpose, so when the conversation needs more, call this again with a topic from TOPICS or a few keywords (e.g. 'tennis results', 'GTI turbo'). A search lists only memories that match; when nothing does, it says so.",
       inputSchema: {
-        query: z.string().max(200).optional().describe('A topic or a few keywords. Empty = the core profile and the list of topics.'),
+        query: z.string().max(200).optional().describe('A topic or a few keywords. Empty = the core profile (or everything, if the user chose that) and the list of topics.'),
         limit: z.number().int().min(1).max(100).optional().describe('Max results for a search (default 30).'),
       },
       annotations: { readOnlyHint: true },
@@ -112,7 +136,8 @@ export function buildServer(brain: Brain): McpServer {
         const rows = await brain.search(q, n)
         return text(rows.length > 0 ? formatMemories(rows) : noMatch(q))
       }
-      // No query: the small core the user chose, then the topics to search by.
+      // No query: everything, if the user chose that; else the small core they chose. Then the topics.
+      if (brain.start() === 'everything') return text(everythingProfile(brain.everything(), brain.topics()))
       const pinned = brain.pinnedCore()
       return text(coreProfile(pinned.length > 0 ? pinned : brain.profileCore(), brain.topics()))
     },

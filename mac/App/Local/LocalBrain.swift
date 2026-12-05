@@ -54,6 +54,8 @@ final class LocalBrain: Sendable {
                 let found = try await ClaudeEngine.shared.suggestTasks(memories: memories, tasks: open)
                 return try json(["suggestions": found, "left": ClaudeEngine.shared.left])
             } catch let f as ClaudeFailure { throw Self.brainError(f.code) }
+        case ("GET", "api/settings"), ("PATCH", "api/settings"):
+            return try await forward(method, path, body)     // an older connector answers 404: the app hides the setting
         default:
             guard route.hasPrefix("api/memories") || route.hasPrefix("api/search") || route.hasPrefix("api/tasks") else {
                 throw BrainError.server("not found")

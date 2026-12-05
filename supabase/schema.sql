@@ -66,3 +66,12 @@ alter table public.memories enable row level security;
 alter table public.brain_keys enable row level security;
 alter table public.tasks enable row level security;
 revoke all on public.memories, public.brain_keys, public.tasks from anon, authenticated;
+
+-- The user's own settings for their Brain, changed only from their apps (never by an AI).
+-- start: what a no-query recall begins every chat with, 'core' (the default) or 'everything'.
+create table if not exists public.brain_settings (
+  k text primary key,
+  v text not null
+);
+alter table public.brain_settings enable row level security;
+revoke all on public.brain_settings from anon, authenticated;

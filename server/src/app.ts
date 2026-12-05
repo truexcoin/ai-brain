@@ -38,6 +38,7 @@ const SESSION_HOURS = 12   // then Touch ID again
 const ADMIN_DIR = new URL('../admin/', import.meta.url).pathname
 
 const nameSchema = z.string().trim().min(1).max(40).regex(/^[\p{L}\p{N} .'_-]+$/u)
+const settingsSchema = z.object({ start: z.enum(['core', 'everything']) }).strict()
 const categorySchema = z.string().trim().min(1).max(40).regex(/^[\p{L}\p{N} _-]+$/u)
 const createSchema = z.object({ content: z.string().trim().min(1).max(2000), category: categorySchema.optional() })
 const patchSchema = z
@@ -204,6 +205,15 @@ export function buildApp(cfg: Config) {
   })
 
   app.get('/b/:key/api/memories', requireKey, async (c) => c.json(await c.get('brain').map()))
+
+  // What a no-query recall starts every chat with. Only the user's apps can change it, never an AI.
+  app.get('/b/:key/api/settings', requireKey, (c) => c.json({ start: c.get('brain').start() }))
+  app.patch('/b/:key/api/settings', small, requireKey, async (c) => {
+    const body = settingsSchema.safeParse(await readJson(c))
+    if (!body.success) return c.json({ error: 'invalid', message: 'Choose "core" or "everything".' }, 400)
+    c.get('brain').setStart(body.data.start)
+    return c.json({ start: c.get('brain').start() })
+  })
 
   app.get('/b/:key/api/search', requireKey, async (c) => {
     const q = (c.req.query('q') ?? '').slice(0, 200)

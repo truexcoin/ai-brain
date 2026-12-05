@@ -64,7 +64,7 @@ enum Snapshot {
         }
         // screens with no memory text
         window(WelcomeView().environment(model), 900, 760, dir.appending(path: "welcome.png"))
-        window(SettingsView().environment(model), 520, 760, dir.appending(path: "settings-local.png"))
+        window(SettingsView().environment(model).environment(brain), 520, 760, dir.appending(path: "settings-local.png"))
         window(TidyView().environment(brain), 900, 700, dir.appending(path: "tidy.png"))
         say("SNAPSHOTS \(dir.path)")
         NSApp.terminate(nil)
@@ -292,6 +292,93 @@ enum Snapshot {
         window(CoreHeader().environment(test), 420, 220, dir.appending(path: "pin-over.png"))
         test.memories = test.memories.map { var m = $0; m.pinned = false; return m }
         window(CoreHeader().environment(test), 420, 220, dir.appending(path: "pin-empty.png"))
+
+        say(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
+        say("SNAPSHOTS \(dir.path)")
+        exit(failures == 0 ? 0 : 1)
+    }
+
+    /// BRAIN_TEST_START=1 with BRAIN_TEST_SERVER=<a demo server> and BRAIN_TEST_KEYCHAIN=1 (website mode), or with
+    /// BRAIN_TEST_CONNECTOR=<a connector on this Mac> ("this Mac" mode): Start every chat with, end to end. The setting
+    /// shows, switching sends PATCH and sticks after a reload, and the Core header follows it. Puts the setting back.
+    /// BRAIN_TEST_START=unsupported: the Brain answers 404, so the setting must stay hidden.
+    /// Prints settings and counts only, never memory text. Never point it at a real Brain.
+    static func runStart(_ model: AppModel, _ brain: BrainModel) async {
+        func say(_ s: String) { print("START \(s)"); fflush(stdout) }
+        var failures = 0
+        func check(_ ok: Bool, _ what: String) { if !ok { failures += 1 }; say("\(ok ? "ok" : "FAILED") \(what)") }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !localTest {
+            // Website mode only with the in-memory Keychain, so nothing here can reach a real Brain.
+            guard TestStore.on else { say("FAILED website mode needs BRAIN_TEST_KEYCHAIN=1"); exit(1) }
+            Brain.isLocal = false
+        }
+        let api = BrainAPI(token: Keychain.token ?? "")
+        /// What the Brain holds right now, read straight from it: "core", "everything", "404" or an error.
+        func onBrain() async -> String {
+            do {
+                let d = try await api.request("GET", "api/settings")
+                return (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["start"] as? String ?? "unreadable"
+            } catch let e as BrainError where e.isNotFound { return "404" } catch { return "error \(error.localizedDescription)" }
+        }
+        func settingsShot(_ name: String) {
+            model.connected = true   // Settings shows the Brain's own sections only when connected
+            window(SettingsView().environment(model).environment(brain), 520, 760, dir.appending(path: "start-\(name).png"))
+        }
+        await brain.load()
+        await brain.loadSettings()
+        say("mode \(Brain.isLocal ? "this Mac" : "website") memories \(brain.memories.count) error \(brain.error ?? "none")")
+        check(brain.loaded, "memories load")
+
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_START"] == "unsupported" {
+            check(await onBrain() == "404", "the Brain answers 404")
+            check(brain.startWith == nil, "the setting is hidden")
+            var threw = false
+            do { try await brain.setStart(.everything) } catch let e as BrainError where e.isNotFound { threw = true } catch {}
+            check(threw && brain.startWith == nil, "a change gets 404 and the setting stays hidden")
+            brain.coreOnly = true
+            check(CoreHeader.lead(brain.startWith) == CoreHeader.lead(.core), "the Core header talks about the Core")
+            settingsShot("unsupported")
+            window(CoreHeader().environment(brain), 420, 220, dir.appending(path: "start-unsupported-core.png"))
+            say(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
+            say("SNAPSHOTS \(dir.path)")
+            exit(failures == 0 ? 0 : 1)
+        }
+
+        guard let before = brain.startWith else { say("FAILED the setting is hidden (\(await onBrain()))"); exit(1) }
+        check(true, "the setting shows (\(before.rawValue))")
+        settingsShot(before.rawValue)
+
+        // Switch to the other choice, the way the radio button does.
+        let other: StartWith = before == .core ? .everything : .core
+        do { try await brain.setStart(other) } catch { say("FAILED switch: \(error.localizedDescription)"); exit(1) }
+        check(brain.startWith == other, "switched to \(other.rawValue)")
+        check(await onBrain() == other.rawValue, "the Brain holds \(other.rawValue) (PATCH sent)")
+        let fresh = BrainModel()
+        await fresh.loadSettings()
+        check(fresh.startWith == other, "a reload reads \(other.rawValue)")
+        settingsShot(other.rawValue)
+
+        // The Core header follows it.
+        for s in [StartWith.everything, .core] {
+            if brain.startWith != s { try? await brain.setStart(s) }
+            brain.coreOnly = true
+            let lead = CoreHeader.lead(brain.startWith)
+            check(s == .everything ? lead.contains("every memory") : lead.hasPrefix("Pinned memories"), "Core header with \(s.rawValue)")
+            window(CoreHeader().environment(brain), 420, 220, dir.appending(path: "start-core-\(s.rawValue).png"))
+        }
+
+        // Anything but core or everything is refused, and changes nothing.
+        var refused = false
+        do { _ = try await api.request("PATCH", "api/settings", body: ["start": "all"]) } catch BrainError.server("invalid") { refused = true } catch {}
+        check(refused, "PATCH {start: all} gets 400 invalid")
+
+        // Put it back.
+        try? await brain.setStart(before)
+        let back = BrainModel()
+        await back.loadSettings()
+        check(back.startWith == before && brain.startWith == before, "put back to \(before.rawValue)")
 
         say(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
         say("SNAPSHOTS \(dir.path)")
@@ -909,6 +996,8 @@ enum Snapshot {
     static func run(_ model: AppModel, _ brain: BrainModel) async {
         if ProcessInfo.processInfo.environment["BRAIN_TEST_MOVE"] == "website" { return await runWebsiteMove(model) }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_MOVE"] != nil { return await runServer(model) }
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_START"] != nil,
+           localTest || ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil { return await runStart(model, brain) }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_PIN"] != nil,
            localTest || ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil { return await runPin(model, brain) }
         if localTest, ProcessInfo.processInfo.environment["BRAIN_TEST_MIRROR"] != nil { return await runMirrorLocal(model, brain) }

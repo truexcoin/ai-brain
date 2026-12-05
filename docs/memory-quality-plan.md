@@ -50,3 +50,17 @@ Both connectors get the same changes: Brain Server (`server/`) and Supabase (`su
   - then `TOPICS:` with each category and its count.
 - Search hits: a memory counts if it is close by meaning (the existing thresholds), contains every query word (full-text AND, with English stemming), or contains the whole query. Otherwise the answer is `Nothing in the Brain matches "<query>". Say you don't know rather than guessing.`
 - Each result line: `[id] (category) text | from <source>, first saved YYYY-MM-DD[, edited YYYY-MM-DD]`. An insight's line adds `(insight: a reflection the user agreed with, not a checked fact)`.
+
+## Start every chat with: Core or Everything
+Some people want every AI to know everything from the first message. Each Brain keeps one setting:
+- `GET /api/settings` returns `{"start": "core"}` (the default) or `{"start": "everything"}`.
+- `PATCH /api/settings {"start": "core"|"everything"}` changes it and returns the same shape. Anything else gets 400.
+- An older connector answers 404: hide the setting.
+- No MCP tool can change it.
+- With `everything`, a no-query `recall` returns `EVERYTHING IN THE BRAIN (N memories):` with every memory, in this order:
+  - pinned, oldest first;
+  - then identity, then preference, oldest first;
+  - then the rest, newest first.
+  - It is capped at 80,000 characters, with the same "left out" line.
+  - Then TOPICS, then: `This is everything the user has saved. Search with recall when you need to check something.`
+- Insights are included, with their tag.

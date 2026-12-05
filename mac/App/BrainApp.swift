@@ -56,7 +56,7 @@ struct BrainApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView().environment(model).preferredColorScheme(.dark)
+            SettingsView().environment(model).environment(brain).preferredColorScheme(.dark)
         }
     }
 }
@@ -192,6 +192,7 @@ struct SignInView: View {
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(BrainModel.self) private var brain: BrainModel?
     @Environment(\.openWindow) private var openWindow
     @State private var atLogin = SMAppService.mainApp.status == .enabled
     @State private var connectors = 0     // bumped when this Mac's connector addresses change
@@ -208,6 +209,9 @@ struct SettingsView: View {
                     }
                     Text("Bring in what your other AIs know about you, or what your notes and documents say. You choose what to keep.")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if let brain, brain.startWith != nil {
+                    SwiftUI.Section("Start every chat with") { StartChoice(brain: brain) }
                 }
             }
             if Brain.isLocal && model.connected {
@@ -256,5 +260,55 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 520)
+        .task(id: model.connected) { if model.connected { await brain?.loadSettings() } }
+    }
+}
+
+/// Start every chat with: Your Core or Everything. Settings shows it only when the Brain has the
+/// setting (an older connector answers 404).
+struct StartChoice: View {
+    let brain: BrainModel
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        Picker("Start every chat with", selection: Binding(get: { brain.startWith ?? .core }, set: { change($0) })) {
+            ForEach(StartWith.allCases, id: \.self) { s in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Self.title(s))
+                    Text(Self.detail(s)).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 3)
+                .tag(s)
+            }
+        }
+        .pickerStyle(.radioGroup)
+        .labelsHidden()
+        .disabled(saving)
+        if let error {
+            Text(error).font(.caption).foregroundStyle(.red)
+        }
+    }
+
+    static func title(_ s: StartWith) -> String { s == .core ? "Your Core" : "Everything" }
+
+    static func detail(_ s: StartWith) -> String {
+        switch s {
+        case .core: "AIs load the memories you pin (about 1,500 tokens), and search for the rest."
+        case .everything: "AIs load every memory at the start of each chat. They know the most, and each chat uses more of the AI's space."
+        }
+    }
+
+    private func change(_ s: StartWith) {
+        guard s != brain.startWith, !saving else { return }
+        saving = true
+        error = nil
+        Task {
+            do { try await brain.setStart(s) }
+            catch let e as BrainError where e.isNotFound {}     // an older connector: the setting hides itself
+            catch { self.error = "Couldn't change how chats start. \(error.localizedDescription)" }
+            saving = false
+        }
     }
 }

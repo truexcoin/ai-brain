@@ -689,11 +689,16 @@ struct CoreHeader: View {
     var body: some View {
         let size = brain.coreSize
         let insights = brain.memories.filter { $0.isPinned && $0.category == "insight" }.count
+        let everything = brain.startWith == .everything
         VStack(alignment: .leading, spacing: 10) {
-            Text("Pinned memories are what every AI sees at the start of a chat. Keep it to what you'd want any AI to know.")
+            Text(Self.lead(brain.startWith))
                 .font(.system(size: 14)).foregroundStyle(Site.ink)
                 .fixedSize(horizontal: false, vertical: true)
-            if size.count > 0 {
+            if everything {
+                // No 6,000-character cap applies, so no meter and no notes about it.
+                Text(size.count == 0 ? "Nothing pinned yet." : "\(size.count.formatted()) pinned \(size.count == 1 ? "memory" : "memories").")
+                    .font(.system(size: 13).monospacedDigit()).foregroundStyle(Site.ink2)
+            } else if size.count > 0 {
                 HStack(spacing: 10) {
                     Capsule().fill(.white.opacity(0.1)).frame(width: 72, height: 4)
                         .overlay(alignment: .leading) {
@@ -706,7 +711,7 @@ struct CoreHeader: View {
                         .font(.system(size: 13).monospacedDigit()).foregroundStyle(Site.ink2)
                 }
             }
-            ForEach(notes(size, insights: insights), id: \.self) { n in
+            ForEach(everything ? [] : notes(size, insights: insights), id: \.self) { n in
                 Text(n).font(.system(size: 13)).foregroundStyle(Site.ink3).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -714,6 +719,13 @@ struct CoreHeader: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Site.line2))
+    }
+
+    /// What the Core is, or, with Everything on, that AIs load every memory and not just these.
+    static func lead(_ start: StartWith?) -> String {
+        start == .everything
+            ? "You chose Everything in Settings, so AIs load every memory at the start of a chat, not just your Core. Pinned memories come first."
+            : "Pinned memories are what every AI sees at the start of a chat. Keep it to what you'd want any AI to know."
     }
 
     private func notes(_ size: (count: Int, chars: Int, fit: Int), insights: Int) -> [String] {

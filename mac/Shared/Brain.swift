@@ -190,6 +190,14 @@ enum BrainError: LocalizedError, Sendable {
     }
 }
 
+extension BrainError {
+    /// The Brain doesn't have this route: an older connector or dashboard answers 404 "not found".
+    var isNotFound: Bool {
+        if case .server(let code) = self { return ["not found", "not_found", "error 404"].contains(code) }
+        return false
+    }
+}
+
 struct BrainAPI: Sendable {
     var token: String
 
