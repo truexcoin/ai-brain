@@ -21,9 +21,13 @@ const model = new Supabase.ai.Session('gte-small')
 // How close (0-1) a memory must be to count as a search match, or as a duplicate.
 // Measured on gte-small: rewordings of one fact score >= 0.996, while different
 // facts on the same topic ("learning drums" vs "learning guitar") score up to ~0.96.
-const MATCH_THRESHOLD = 0.8
+// Measured on gte-small: unrelated short queries score up to ~0.81 against a real Brain's notes
+// ("BRAIN SYSTEM TEST" against an ACT note), while true matches score 0.83 and up.
+const MATCH_THRESHOLD = 0.85
 const MATCH_SPREAD = 0.05 // only keep results within this distance of the best match
 const DUPLICATE_THRESHOLD = 0.985
+// How long the core a no-query recall returns may be (about 1,500 tokens).
+const CORE_CHARS = 6000
 // The dashboard's map joins each memory to its closest neighbours at or above this.
 const LINK_THRESHOLD = 0.86
 const LINKS_PER_MEMORY = 2
@@ -44,8 +48,10 @@ async function backfillEmbeddings() {
 
 const INSTRUCTIONS = `This connector is the user's personal long-term memory, shared by all of their AI assistants (Claude, ChatGPT and others). What one assistant saves, the others can read.
 
-- At the start of each conversation, call recall with no query to load the user's core profile, and follow the preferences in it. Call recall with keywords whenever knowing more about the user would improve your answer.
-- Save how the user wants you to respond under category "preference", and who they are (name, location, school, personality) under "identity".
+- At the start of each conversation, call recall with no query. It returns the user's core profile and a list of TOPICS with counts. Follow the preferences in the core.
+- The core is small on purpose. Whenever knowing more about the user would improve your answer, call recall with a topic from TOPICS or a few keywords. If recall says nothing matches, say you don't know rather than guessing.
+- A memory marked as an insight is a reflection the user agreed with, not a checked fact.
+- Save how the user wants you to respond under category "preference", and who they are (name, location, school, personality) under "identity". For anything else, reuse a topic name from TOPICS when one fits rather than making up a new one.
 - When the user shares a lasting fact about themselves (name, preferences, goals, projects, people in their life, important events), call remember. Skip small talk and one-off details.
 - Never save passwords, API keys, financial account numbers or similar secrets.
 - If a stored fact has changed, call update_memory rather than saving a duplicate. Call forget when the user asks you to forget something.
@@ -57,13 +63,66 @@ type Memory = {
   content: string
   category: string
   source: string
+  created_at: Date
   updated_at: Date
+  pinned: boolean
+}
+
+const MEMORY_COLS = sql`id, content, category, source, created_at, updated_at, pinned`
+
+const INSIGHT_NOTE = '(insight: a reflection the user agreed with, not a checked fact)'
+
+function formatMemory(m: Memory): string {
+  const first = m.created_at.toISOString().slice(0, 10)
+  const edited = m.updated_at.toISOString().slice(0, 10)
+  return `[${m.id}] (${m.category}) ${m.content} | from ${m.source}, first saved ${first}` +
+    (edited !== first ? `, edited ${edited}` : '') + (m.category === 'insight' ? ` ${INSIGHT_NOTE}` : '')
 }
 
 function formatMemories(rows: Memory[]): string {
-  return rows
-    .map((m) => `[${m.id}] (${m.category}) ${m.content} | saved by ${m.source}, ${m.updated_at.toISOString().slice(0, 10)}`)
-    .join('\n')
+  return rows.map(formatMemory).join('\n')
+}
+
+/**
+ * A no-query recall: the core (pinned memories, or else identity then preference; never insights)
+ * up to CORE_CHARS, how many were left out, then every topic with its count.
+ */
+function coreProfile(candidates: Memory[], topics: { category: string; n: number }[]): string {
+  if (topics.length === 0) return 'The memory is empty. Nothing has been saved about the user yet.'
+  const lines: string[] = []
+  let used = 0
+  for (const m of candidates) {
+    const line = formatMemory(m)
+    const add = line.length + (lines.length > 0 ? 1 : 0)
+    if (used + add > CORE_CHARS) break
+    lines.push(line)
+    used += add
+  }
+  const left = candidates.length - lines.length
+  const leftOut = left > 0
+    ? `\n${left} more profile ${left === 1 ? 'memory was' : 'memories were'} left out to keep this short. Search by topic or keywords to find ${left === 1 ? 'it' : 'them'}.`
+    : ''
+  return `CORE PROFILE:\n${lines.join('\n') || '(none yet)'}${leftOut}\n\n` +
+    `${topicLine(topics)}\n\n` +
+    'The core is small on purpose. When the conversation needs more, call recall with a topic from TOPICS or a few keywords.'
+}
+
+/** A topic an AI gave, made safe to list back to every AI: letters, digits, spaces, _ and - only. */
+function cleanTopic(c: string | undefined): string | undefined {
+  const t = (c ?? '').toLowerCase().replace(/[^\p{L}\p{N} _-]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
+  return t || undefined
+}
+
+/** The biggest topics, so the list stays short however many an AI has made up. */
+const TOPICS_SHOWN = 40
+function topicLine(topics: { category: string; n: number }[]): string {
+  const shown = topics.slice(0, TOPICS_SHOWN).map((t) => `${t.category} (${t.n})`).join(', ')
+  const more = topics.length - TOPICS_SHOWN
+  return `TOPICS: ${shown}${more > 0 ? `, and ${more} more` : ''}`
+}
+
+function noMatch(q: string): string {
+  return `Nothing in the Brain matches "${q}". Say you don't know rather than guessing.`
 }
 
 function text(t: string) {
@@ -80,23 +139,42 @@ async function sha256(s: string): Promise<string> {
 
 type Scored = Memory & { similarity: number }
 
-/** Matches by meaning OR by keyword, best first. Empty when the query has no words or nothing matches. */
+/** The topic names a query could mean: the whole query and each word, as typed, singular and plural. */
+function topicNames(q: string): string[] {
+  const whole = q.trim().toLowerCase()
+  const out = new Set<string>()
+  for (const w of [whole, ...(whole.match(/[\p{L}\p{N}]+/gu) ?? [])]) {
+    if (w.length < 3) continue
+    out.add(w); out.add(w.replace(/s$/, '')); out.add(w + 's')
+  }
+  return [...out]
+}
+
+/**
+ * Memories close by meaning, holding every query word (stemmed, stop words aside) or holding the
+ * whole query, best first. Empty when the query has no words or nothing matches: no near misses.
+ */
 async function searchMemories(query: string, limit: number): Promise<Scored[]> {
   const q = query.trim()
   const words = q.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []
   if (words.length === 0) return []
   await backfillEmbeddings()
   const vec = await embed(q)
-  const tsq = words.join(' | ')
+  // Every word must be there: one shared word isn't a match. The whole query, as typed, is. The words
+  // are split the same way as on a Brain Server (letters and digits only, so "follow-up" is "follow"
+  // and "up"), and to_tsquery drops the English stop words.
+  const tsq = words.join(' & ')
+  const like = '%' + q.replace(/[\\%_]/g, (ch) => '\\' + ch) + '%'
   return await sql<Scored[]>`
     with scored as (
       select *, coalesce(-(embedding <#> ${vec}::extensions.vector), 0) as similarity
       from memories
     ), best as (select max(similarity) as top from scored)
-    select id, content, category, source, updated_at, similarity from scored, best
+    select ${MEMORY_COLS}, similarity from scored, best
     where similarity >= greatest(${MATCH_THRESHOLD}, best.top - ${MATCH_SPREAD})
        or fts @@ to_tsquery('english', ${tsq})
-       or content ilike ${'%' + q + '%'}
+       or content ilike ${like}
+       or category = any(${topicNames(q)}::text[])
     order by similarity + ts_rank(fts, to_tsquery('english', ${tsq})) desc
     limit ${limit}`
 }
@@ -119,18 +197,27 @@ async function saveMemory(content: string, category: string | undefined, source:
   return { saved: true, id: Number(row.id) }
 }
 
-/** Changes a memory's text (and re-embeds it) and/or its category. False if there is no such memory. */
-async function updateMemory(id: number, content: string | undefined, category: string | undefined): Promise<boolean> {
+/**
+ * Changes a memory's text (and re-embeds it), its category and/or whether it's pinned. False if
+ * there is no such memory. Pinning alone leaves updated_at as it was: the fact didn't change.
+ */
+async function updateMemory(id: number, content: string | undefined, category: string | undefined, pinned?: boolean): Promise<boolean> {
   const fact = content?.trim()
+  const pin = pinned ?? null
   const rows = fact
     ? await sql`
         update memories set content = ${fact},
           embedding = ${await embed(fact)}::extensions.vector,
           category = coalesce(${category?.toLowerCase() ?? null}, category),
+          pinned = coalesce(${pin}::boolean, pinned),
           updated_at = now()
         where id = ${id} returning id`
+    : category !== undefined
+    ? await sql`
+        update memories set category = ${category.toLowerCase()}, pinned = coalesce(${pin}::boolean, pinned), updated_at = now()
+        where id = ${id} returning id`
     : await sql`
-        update memories set category = coalesce(${category?.toLowerCase() ?? null}, category), updated_at = now()
+        update memories set pinned = coalesce(${pin}::boolean, pinned)
         where id = ${id} returning id`
   return rows.length > 0
 }
@@ -223,10 +310,10 @@ function buildServer(): McpServer {
     {
       title: 'Recall memories',
       description:
-        "Search the user's shared long-term memory. At the start of every conversation, call this with NO query: that returns the user's core profile (identity and how they want you to respond) plus recent memories. Then pass a few keywords (e.g. 'tennis results', 'GTI turbo') to find something specific.",
+        "Search the user's shared long-term memory. At the start of every conversation, call this with NO query: that returns the user's core profile (the memories the user pinned, or else who they are and how they want you to respond) and a list of TOPICS with counts. The core is small on purpose, so when the conversation needs more, call this again with a topic from TOPICS or a few keywords (e.g. 'tennis results', 'GTI turbo'). A search lists only memories that match; when nothing does, it says so.",
       inputSchema: {
-        query: z.string().max(200).optional().describe('Keywords to search for. Empty = most recent memories.'),
-        limit: z.number().int().min(1).max(100).optional().describe('Max results (default 30).'),
+        query: z.string().max(200).optional().describe('A topic or a few keywords. Empty = the core profile and the list of topics.'),
+        limit: z.number().int().min(1).max(100).optional().describe('Max results for a search (default 30).'),
       },
       annotations: { readOnlyHint: true },
     },
@@ -235,30 +322,20 @@ function buildServer(): McpServer {
       const q = (query ?? '').trim()
       const words = q.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []
       if (words.length > 0) {
+        // A search answers with matches only. No near misses, so an AI can tell "not in the Brain".
         const rows = await searchMemories(q, n)
-        if (rows.length > 0) return text(formatMemories(rows))
+        return text(rows.length > 0 ? formatMemories(rows) : noMatch(q))
       }
-      if (words.length === 0) {
-        // No query: the user's core profile (who they are + how they want to be
-        // treated) always comes first, then the most recent other memories.
-        const core = await sql<Memory[]>`
-          select id, content, category, source, updated_at from memories
-          where category in ('identity', 'preference') order by id`
-        const recent = await sql<Memory[]>`
-          select id, content, category, source, updated_at from memories
-          where category not in ('identity', 'preference')
-          order by updated_at desc limit ${n}`
-        if (core.length + recent.length === 0) {
-          return text('The memory is empty. Nothing has been saved about the user yet.')
-        }
-        return text(
-          `CORE PROFILE:\n${formatMemories(core) || '(none yet)'}\n\nRECENT MEMORIES:\n${formatMemories(recent) || '(none)'}\n\nSearch with a query for anything more specific.`,
-        )
-      }
-      const recent = await sql<Memory[]>`
-        select id, content, category, source, updated_at from memories
-        order by updated_at desc limit ${n}`
-      return text('No direct matches. Most recent memories instead:\n' + formatMemories(recent))
+      // No query: the small core the user chose, then the topics to search by.
+      const pinned = await sql<Memory[]>`
+        select ${MEMORY_COLS} from memories where pinned and category <> 'insight'
+        order by created_at, id`
+      const core = pinned.length > 0 ? pinned : await sql<Memory[]>`
+        select ${MEMORY_COLS} from memories where category in ('identity', 'preference')
+        order by case category when 'identity' then 0 else 1 end, created_at, id`
+      const topics = await sql<{ category: string; n: number }[]>`
+        select category, count(*)::int as n from memories group by category order by n desc, category collate "C"`
+      return text(coreProfile(core, topics))
     },
   )
 
@@ -269,17 +346,17 @@ function buildServer(): McpServer {
       description:
         "Save one lasting fact about the user to their shared memory. Write it as one short, self-contained sentence (e.g. 'Sam is learning the drums.'). Check recall first to avoid duplicates.",
       inputSchema: {
-        content: z.string().min(1).max(2000).describe('The fact, as one short sentence.'),
+        content: z.string().trim().min(1).max(2000).describe('The fact, as one short sentence.'),
         category: z
           .string()
           .max(40)
           .optional()
-          .describe('One word, e.g. identity, preference, goal, project, person, health, work, hobby.'),
+          .describe("One word, e.g. identity, preference, goal, project, person, health, work, hobby. Reuse a topic from recall's TOPICS when one fits."),
         source: z.string().max(40).optional().describe("Which assistant is saving this, e.g. 'claude' or 'chatgpt'."),
       },
     },
     async ({ content, category, source }) => {
-      const result = await saveMemory(content, category, source)
+      const result = await saveMemory(content, cleanTopic(category), source)
       if (!result.saved) {
         return text(
           `Not saved: memory #${result.dupe.id} already says "${result.dupe.content}". If the fact changed, call update_memory on #${result.dupe.id}.`,
@@ -296,13 +373,13 @@ function buildServer(): McpServer {
       description: 'Replace the text of an existing memory when a fact about the user has changed. Get the id from recall.',
       inputSchema: {
         id: z.number().int().describe('Memory id from recall.'),
-        content: z.string().min(1).max(2000).describe('The corrected fact.'),
+        content: z.string().trim().min(1).max(2000).describe('The corrected fact.'),
         category: z.string().max(40).optional(),
       },
       annotations: { idempotentHint: true },
     },
     async ({ id, content, category }) => {
-      const ok = await updateMemory(id, content, category)
+      const ok = await updateMemory(id, content, cleanTopic(category))
       return text(ok ? `Updated memory #${id}.` : `No memory with id ${id}.`)
     },
   )
@@ -455,6 +532,7 @@ type ApiMemory = {
   source: string
   created_at: string
   updated_at: string
+  pinned: boolean
   x: number
   y: number
 }
@@ -462,8 +540,8 @@ type ApiMemory = {
 async function mapOfMemories(): Promise<{ memories: ApiMemory[]; links: [number, number, number][] }> {
   await backfillEmbeddings()
   const rows = await sql<
-    { id: number; content: string; category: string; source: string; created_at: Date; updated_at: Date; embedding: string | null }[]
-  >`select id, content, category, source, created_at, updated_at, embedding::text as embedding
+    { id: number; content: string; category: string; source: string; created_at: Date; updated_at: Date; pinned: boolean; embedding: string | null }[]
+  >`select id, content, category, source, created_at, updated_at, pinned, embedding::text as embedding
     from memories order by updated_at desc`
   const withVec = rows.filter((r) => r.embedding !== null)
   const vecs = withVec.map((r) => JSON.parse(r.embedding!) as number[])
@@ -500,6 +578,7 @@ async function mapOfMemories(): Promise<{ memories: ApiMemory[]; links: [number,
         source: r.source,
         created_at: r.created_at.toISOString(),
         updated_at: r.updated_at.toISOString(),
+        pinned: r.pinned,
         x: Math.round(x * 10000) / 10000,
         y: Math.round(y * 10000) / 10000,
       }
@@ -513,10 +592,16 @@ async function mapOfMemories(): Promise<{ memories: ApiMemory[]; links: [number,
 
 const app = new Hono().basePath('/brain')
 
+const AI_KEY_LABELS = new Set(['claude', 'chatgpt', 'perplexity'])
+
 async function requireKey(c: Context, next: Next) {
   const hash = await sha256(c.req.param('key') ?? '')
-  const allowed = await sql`select 1 from brain_keys where key_hash = ${hash}`
-  if (allowed.length === 0) return c.json({ error: 'not found' }, 404)
+  const [key] = await sql<{ label: string }[]>`select label from brain_keys where key_hash = ${hash}`
+  if (!key) return c.json({ error: 'not found' }, 404)
+  // The JSON routes are the apps' (pinning, editing, import). The keys made for an AI can't reach them,
+  // so an AI's connector address can't pin, as on a Brain Server. Keys with other names (older setups
+  // named them by hand, and a website may use one) keep working.
+  if (c.req.path.includes('/api/') && AI_KEY_LABELS.has(key.label)) return c.json({ error: 'not found' }, 404)
   await next()
 }
 
@@ -532,8 +617,8 @@ app.all('/:key/mcp', requireKey, async (c) => {
 const categorySchema = z.string().trim().min(1).max(40).regex(/^[\p{L}\p{N} _-]+$/u)
 const createSchema = z.object({ content: z.string().trim().min(1).max(2000), category: categorySchema.optional() })
 const patchSchema = z
-  .object({ content: z.string().trim().min(1).max(2000).optional(), category: categorySchema.optional() })
-  .refine((b) => b.content !== undefined || b.category !== undefined, 'Nothing to change.')
+  .object({ content: z.string().trim().min(1).max(2000).optional(), category: categorySchema.optional(), pinned: z.boolean().optional() })
+  .refine((b) => b.content !== undefined || b.category !== undefined || b.pinned !== undefined, 'Nothing to change.')
 const idSchema = z.coerce.number().int().positive()
 
 async function readJson(c: Context): Promise<unknown> {
@@ -549,7 +634,7 @@ app.get('/:key/api/memories', requireKey, async (c) => c.json(await mapOfMemorie
 app.get('/:key/api/search', requireKey, async (c) => {
   const q = (c.req.query('q') ?? '').slice(0, 200)
   const rows = await searchMemories(q, 30)
-  return c.json({ results: rows.map((r) => ({ id: Number(r.id), score: Math.round(Number(r.similarity) * 1000) / 1000 })) })
+  return c.json({ results: rows.map((r) => ({ id: Number(r.id), score: Math.round(Number(r.similarity) * 1000) / 1000, pinned: r.pinned })) })
 })
 
 app.post('/:key/api/memories', requireKey, async (c) => {
@@ -564,7 +649,7 @@ app.patch('/:key/api/memories/:id', requireKey, async (c) => {
   const id = idSchema.safeParse(c.req.param('id'))
   const body = patchSchema.safeParse(await readJson(c))
   if (!id.success || !body.success) return c.json({ error: 'invalid', message: 'Nothing valid to change.' }, 400)
-  const ok = await updateMemory(id.data, body.data.content, body.data.category)
+  const ok = await updateMemory(id.data, body.data.content, body.data.category, body.data.pinned)
   return ok ? c.json({ id: id.data }) : c.json({ error: 'not_found' }, 404)
 })
 

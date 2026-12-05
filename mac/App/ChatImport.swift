@@ -276,7 +276,7 @@ enum ChatImport {
         - anything else you'd want to know to help me well
 
         Rules:
-        - One fact per item, written as one short sentence in the third person, starting with my name if you know it (for example: "Jordan plays bass in a band.").
+        - One fact per item, written as one short sentence (under 300 characters) in the third person, starting with my name if you know it (for example: "Jordan plays bass in a band.").
         - Only things that will stay true for months. Skip one-off details from single chats.
         - Never include passwords, API keys, account or card numbers, or other secrets.
         - Give each fact a short lowercase topic. Use these when they fit: \(all.prefix(16).joined(separator: ", ")).

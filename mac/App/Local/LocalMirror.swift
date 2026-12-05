@@ -180,7 +180,7 @@ extension Prompts {
     - headline: one sharp sentence, under 90 characters.
     - detail: 2 or 3 sentences showing the evidence from their notes and why it matters.
     - change: one concrete thing to do differently, starting with a verb, under 140 characters.
-    - memory: the insight as a short third-person note for their Brain, in the same style as the existing notes (if they name the user, do the same).
+    - memory: the insight as a short third-person note for their Brain, under 300 characters, in the same style as the existing notes (if they name the user, do the same).
     - Don't repeat or rephrase anything in the rejected list (the user said it isn't them) or the kept list (they already have it).
     - Never mention passwords, PINs, account, card or ID numbers, even if a note holds one.
     - If the notes suggest the user may be in danger or thinking of hurting themselves, make that the first insight, say it directly and kindly, and tell them to talk to someone they trust or a crisis line now.
@@ -285,11 +285,11 @@ extension Prompts {
             let headline = String(squashed(i["headline"]).prefix(140))
             let detail = String(squashed(i["detail"]).prefix(700))
             let change = String(squashed(i["change"]).prefix(240))
-            let memory = String(squashed(i["memory"]).prefix(500))
+            let memory = squashed(i["memory"])     // saved as a memory: too long is skipped, never cut
             var ids: [Int] = []
             for case let x as Int in i["ids"] as? [Any] ?? [] where known.contains(x) && !ids.contains(x) { ids.append(x) }
             let key = headline.lowercased()
-            guard headline.count >= 8, memory.count >= 8, !ids.isEmpty, !seen.contains(key),
+            guard headline.count >= 8, (8...memoryMax).contains(memory.count), !ids.isEmpty, !seen.contains(key),
                   ![headline, detail, change, memory].contains(where: looksSecret) else { continue }
             seen.insert(key)
             out.append(.init(headline: headline, detail: detail, change: change, memory: memory, ids: Array(ids.prefix(12))))

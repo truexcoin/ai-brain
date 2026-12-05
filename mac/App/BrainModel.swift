@@ -12,6 +12,10 @@ struct Memory: Codable, Identifiable, Hashable, Sendable {
     var source: String
     var created_at: String?
     var updated_at: String?
+    /// Pinned to Core: what every AI loads first. Older connectors leave it out (nil).
+    var pinned: Bool?
+
+    var isPinned: Bool { pinned == true }
 
     /// "ChatGPT", "Claude Code", "Import"…
     var sourceName: String {
@@ -175,7 +179,14 @@ final class BrainModel {
         didSet { if !fromMap { bridge.select(selected) } }
     }
     var topic: String? {
-        didSet { if topic != oldValue { bridge.topic(topic); selected = nil } }
+        didSet {
+            if topic != oldValue { bridge.topic(topic); selected = nil }
+            if topic != nil { coreOnly = false }
+        }
+    }
+    /// The Core filter: only the pinned memories, in the order every AI loads them.
+    var coreOnly = false {
+        didSet { if coreOnly, topic != nil { topic = nil } }
     }
     var query = "" {
         didSet { if query != oldValue { scheduleSearch() } }
@@ -260,7 +271,7 @@ final class BrainModel {
         poll?.cancel()
         askTask?.cancel()
         searchTask?.cancel()
-        memories = []; links = []; chat = []; chatID = nil; selected = nil; loaded = false
+        memories = []; links = []; chat = []; chatID = nil; selected = nil; loaded = false; coreOnly = false
         chats = ChatHistory.load()      // empty after Disconnect This Mac
         query = ""; results = nil; topic = nil; claudeLeft = nil; asking = false; searching = false
         qRound = nil; qAnswers = [:]; qIndex = 0; qAnswered = 0; qLearned = 0; qRounds = 0
@@ -286,6 +297,7 @@ final class BrainModel {
             error = nil
             if let s = selected, !memories.contains(where: { $0.id == s }) { selected = nil }
             if let t = topic, !memories.contains(where: { $0.category == t }) { topic = nil }
+            if coreOnly, !pinsSupported { coreOnly = false }
         } catch {
             self.error = error.localizedDescription
         }
@@ -296,15 +308,50 @@ final class BrainModel {
             .sorted { $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name }
     }
 
-    /// The list beside the map: the topic filter, then search results best first, else newest first.
+    /// The list beside the map: the topic or Core filter, then search results best first, else newest first
+    /// (Core: oldest first, the order every AI loads them in).
     var visible: [Memory] {
         var list = topic.map { t in memories.filter { $0.category == t } } ?? memories
+        if coreOnly { list = list.filter(\.isPinned) }
         if let results {
             list = list.filter { results[$0.id] != nil }.sorted { (results[$0.id] ?? 0) > (results[$1.id] ?? 0) }
+        } else if coreOnly {
+            list.sort(by: Self.loadOrder)
         } else {
             list.sort { ($0.updated_at ?? "") > ($1.updated_at ?? "") }
         }
         return list
+    }
+
+    // MARK: Core
+
+    /// The connector's memories carry `pinned` (older Supabase connectors don't: then pinning is hidden).
+    var pinsSupported: Bool { memories.contains { $0.pinned != nil } }
+
+    static let coreLimit = 6000
+    static func loadOrder(_ a: Memory, _ b: Memory) -> Bool {
+        (a.created_at ?? "", a.id) < (b.created_at ?? "", b.id)
+    }
+
+    /// What every AI loads first: the pinned memories, oldest first. Insights never load first.
+    var core: [Memory] { memories.filter { $0.isPinned && $0.category != "insight" }.sorted(by: Self.loadOrder) }
+
+    /// The core's size, and how many pins fit under the cap (AIs stop at the first one that won't).
+    var coreSize: (count: Int, chars: Int, fit: Int) {
+        var chars = 0, fit = 0, full = false
+        let list = core
+        for m in list {
+            chars += m.content.count
+            if !full && chars <= Self.coreLimit { fit += 1 } else { full = true }
+        }
+        return (list.count, chars, fit)
+    }
+
+    /// Pin to Core or Unpin. Doesn't change when the memory was last edited.
+    func setPinned(_ m: Memory, _ on: Bool) async throws {
+        _ = try await api.request("PATCH", "api/memories/\(m.id)", body: ["pinned": on])
+        await load()
+        bridge.reload()
     }
 
     func memory(_ id: Int?) -> Memory? { id.flatMap { i in memories.first { $0.id == i } } }
@@ -378,10 +425,19 @@ final class BrainModel {
         bridge.reload()
     }
 
+    /// A merge keeps the first note: if a note merged away was pinned, the kept one takes the pin.
+    private func carryPin(_ s: TidySuggestion, _ body: inout [String: Any?]) {
+        guard s.kind == "merge", pinsSupported, memory(s.ids.first)?.isPinned == false,
+              s.ids.dropFirst().contains(where: { memory($0)?.isPinned == true }) else { return }
+        body["pinned"] = true
+    }
+
     private func send(_ s: TidySuggestion) async throws {
         switch s.kind {
         case "merge", "update":
-            _ = try await api.request("PATCH", "api/memories/\(s.ids[0])", body: ["content": s.content, "category": s.category])
+            var body: [String: Any?] = ["content": s.content, "category": s.category]
+            carryPin(s, &body)
+            _ = try await api.request("PATCH", "api/memories/\(s.ids[0])", body: body)
             for id in s.ids.dropFirst() { _ = try await api.request("DELETE", "api/memories/\(id)") }
         default:
             for id in s.ids { _ = try await api.request("DELETE", "api/memories/\(id)") }
@@ -474,7 +530,9 @@ final class BrainModel {
                                     before: before.map { .init(id: $0.id, content: $0.content, category: $0.category) })
             if s.kind != "forget" {
                 let after = TidyChange.Note(id: s.ids[0], content: s.content, category: s.category.isEmpty ? before[0].category : s.category)
-                do { _ = try await api.request("PATCH", "api/memories/\(after.id)", body: ["content": after.content, "category": after.category]) }
+                var body: [String: Any?] = ["content": after.content, "category": after.category]
+                carryPin(s, &body)
+                do { _ = try await api.request("PATCH", "api/memories/\(after.id)", body: body) }
                 catch { failed += 1; continue }
                 change.after = after
             }
@@ -582,10 +640,11 @@ final class BrainModel {
         return r.id
     }
 
-    func edit(_ m: Memory, content: String, category: String) async throws {
+    func edit(_ m: Memory, content: String, category: String, pinned: Bool? = nil) async throws {
         var body: [String: Any?] = [:]
         if content != m.content { body["content"] = content }
         if category != m.category { body["category"] = category }
+        if let pinned, pinned != m.isPinned { body["pinned"] = pinned }
         guard !body.isEmpty else { return }
         _ = try await api.request("PATCH", "api/memories/\(m.id)", body: body)
         await load()

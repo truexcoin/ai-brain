@@ -16,6 +16,9 @@ create table if not exists public.memories (
   fts tsvector generated always as (to_tsvector('english', content || ' ' || category)) stored,
   embedding extensions.vector(384)
 );
+-- Pinned memories are the small core an AI loads at the start of a chat. Only the user pins (in the
+-- app or the website); no AI tool can. Added in Dec 2026: this line also adds it to older Brains.
+alter table public.memories add column if not exists pinned boolean not null default false;
 create index if not exists memories_fts_idx on public.memories using gin (fts);
 create index if not exists memories_updated_idx on public.memories (updated_at desc);
 create index if not exists memories_embedding_idx on public.memories using hnsw (embedding extensions.vector_ip_ops);

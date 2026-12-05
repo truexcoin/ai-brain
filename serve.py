@@ -370,12 +370,17 @@ class Demo:
             for fact in facts:
                 when = now - timedelta(days=rnd.randint(0, 60), minutes=rnd.randint(0, 1440))
                 self._insert(fact, cat, rnd.choice(["claude", "chatgpt", "claude-code", "import"]), when)
+        # A small core to start with, so the demo shows what every AI loads first.
+        for r in self.rows.values():
+            r["pinned"] = r["content"] in self.PINNED
+
+    PINNED = {"Alex goes by Lex with friends.", "Alex wants short, direct answers first, details after."}
 
     def _insert(self, content: str, category: str, source: str, when: datetime) -> int:
         mid = self.next_id
         self.next_id += 1
         self.rows[mid] = {"id": mid, "content": content, "category": category, "source": source,
-                          "created_at": when.isoformat(), "updated_at": when.isoformat()}
+                          "created_at": when.isoformat(), "updated_at": when.isoformat(), "pinned": False}
         return mid
 
     @staticmethod
@@ -500,15 +505,24 @@ class Demo:
         return 201, {"id": mid}
 
     def patch(self, mid: int, body: dict) -> tuple[int, dict]:
+        """Like the connector: content, category and pinned, alone or together. Pinning alone keeps updated_at."""
+        if not isinstance(body, dict) or ("pinned" in body and not isinstance(body["pinned"], bool)):
+            return 400, {"error": "invalid", "message": "pinned is true or false."}
+        content = str(body.get("content") or "").strip()
+        if len(content) > 2000:   # refused, never cut
+            return 400, {"error": "invalid", "message": "Write the memory as 1 to 2000 characters."}
         with self.lock:
             row = self.rows.get(mid)
             if row is None:
                 return 404, {"error": "not_found"}
-            if body.get("content"):
-                row["content"] = str(body["content"]).strip()[:2000]
+            if content:
+                row["content"] = content
             if body.get("category"):
                 row["category"] = str(body["category"]).lower()[:40]
-            row["updated_at"] = datetime.now(timezone.utc).isoformat()
+            if "pinned" in body:
+                row["pinned"] = body["pinned"]
+            if content or body.get("category"):
+                row["updated_at"] = datetime.now(timezone.utc).isoformat()
         return 200, {"id": mid}
 
     def delete(self, mid: int) -> tuple[int, dict | None]:
@@ -948,7 +962,10 @@ class AutoTidy:
             change = {"kind": s["kind"], "reason": s["reason"],
                       "before": [{"id": i, "content": current[i]["content"], "category": current[i]["category"]} for i in ids],
                       "after": {"content": s["content"], "category": s["category"]}, "deleted": []}
-            if brain_send("PATCH", f"/api/memories/{keep}", {"content": s["content"], "category": s["category"]}) != 200:
+            patch = {"content": s["content"], "category": s["category"]}
+            if any(current[i].get("pinned") is True for i in rest) and current[keep].get("pinned") is False:
+                patch["pinned"] = True   # a pin on a note merged away stays with the note that keeps its fact
+            if brain_send("PATCH", f"/api/memories/{keep}", patch) != 200:
                 break
             touched.update(ids)
             for i in rest:

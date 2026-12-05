@@ -86,8 +86,12 @@ struct EditMemorySheet: View {
     let memory: Memory
     @State private var text = ""
     @State private var topic = ""
+    @State private var pinned = false
     @State private var busy = false
     @State private var error: String?
+
+    /// Insights never load first, so they can't be pinned (one pinned elsewhere can still be unpinned).
+    private var canPin: Bool { brain.pinsSupported && (memory.isPinned || memory.category != "insight") }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -95,6 +99,7 @@ struct EditMemorySheet: View {
             Form {
                 TextField("Memory", text: $text, axis: .vertical).lineLimit(3...8)
                 TopicField(topic: $topic)
+                if canPin { Toggle("Pin to Core", isOn: $pinned) }
             }
             .formStyle(.grouped)
             if let error { Text(error).font(.callout).foregroundStyle(Color(hex: "#ff8a7a")) }
@@ -106,7 +111,8 @@ struct EditMemorySheet: View {
                     Task {
                         do {
                             try await brain.edit(memory, content: text.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                 category: topic.trimmingCharacters(in: .whitespaces).lowercased())
+                                                 category: topic.trimmingCharacters(in: .whitespaces).lowercased(),
+                                                 pinned: canPin ? pinned : nil)
                             dismiss()
                         } catch { self.error = error.localizedDescription }
                         busy = false
@@ -119,6 +125,6 @@ struct EditMemorySheet: View {
         }
         .padding(24)
         .frame(width: 480)
-        .onAppear { text = memory.content; topic = memory.category }
+        .onAppear { text = memory.content; topic = memory.category; pinned = memory.isPinned }
     }
 }

@@ -200,6 +200,104 @@ enum Snapshot {
         NSApp.terminate(nil)
     }
 
+    /// BRAIN_TEST_PIN=1 with BRAIN_TEST_SERVER=<a demo server> and BRAIN_TEST_KEYCHAIN=1 (website mode), or with BRAIN_TEST_CONNECTOR=<a
+    /// stand-in connector on this Mac> ("this Mac" mode): Pin to Core end to end, and the Core list drawn.
+    /// BRAIN_TEST_PIN=unsupported: the connector leaves `pinned` out, so every pin control must be hidden.
+    /// Prints ids and counts only, never memory text. Never point it at a real Brain.
+    static func runPin(_ model: AppModel, _ brain: BrainModel) async {
+        func say(_ s: String) { print("PIN \(s)"); fflush(stdout) }
+        var failures = 0
+        func check(_ ok: Bool, _ what: String) { if !ok { failures += 1 }; say("\(ok ? "ok" : "FAILED") \(what)") }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "snap")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func shot(_ name: String, _ w: CGFloat = 1320, _ h: CGFloat = 840) {
+            window(MainView().environment(model).environment(brain), w, h, dir.appending(path: "pin-\(name).png"))
+        }
+        if !localTest {
+            // Website mode only with the in-memory Keychain, so nothing here can reach a real Brain.
+            guard TestStore.on else { say("FAILED website mode needs BRAIN_TEST_KEYCHAIN=1"); exit(1) }
+            Brain.isLocal = false
+        }
+        await brain.load()
+        model.pane = .memories
+        say("mode \(Brain.isLocal ? "this Mac" : "website") memories \(brain.memories.count) error \(brain.error ?? "none")")
+        check(brain.loaded && !brain.memories.isEmpty, "memories load")
+        let supported = ProcessInfo.processInfo.environment["BRAIN_TEST_PIN"] != "unsupported"
+        check(brain.pinsSupported == supported, "pin controls \(supported ? "shown" : "hidden")")
+        if !supported {
+            brain.coreOnly = true
+            await brain.load()
+            check(!brain.coreOnly, "Core filter turns itself off")
+            brain.selected = brain.memories.first?.id
+            shot("unsupported-selected")
+            window(EditMemorySheet(memory: brain.memories[0]).environment(brain), 480, 360, dir.appending(path: "pin-unsupported-edit.png"))
+            say(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
+            say("SNAPSHOTS \(dir.path)")
+            exit(failures == 0 ? 0 : 1)
+        }
+
+        // Pin one, from the card's button.
+        let pinnedBefore = brain.memories.filter(\.isPinned).count
+        guard let m = brain.memories.first(where: { !$0.isPinned && $0.category != "insight" }) else {
+            say("FAILED nothing to pin"); exit(1)
+        }
+        do { try await brain.setPinned(m, true) } catch { say("FAILED pin: \(error.localizedDescription)"); exit(1) }
+        let now = brain.memory(m.id)
+        check(now?.isPinned == true, "pinned #\(m.id)")
+        check(now?.updated_at == m.updated_at && now?.content == m.content, "pinning kept the text and updated_at")
+        check(brain.memories.filter(\.isPinned).count == pinnedBefore + 1, "one more pinned (\(pinnedBefore) -> \(pinnedBefore + 1))")
+
+        // The Core filter: only pinned, oldest first; a topic turns it off.
+        brain.coreOnly = true
+        let core = brain.visible
+        check(!core.isEmpty && core.allSatisfy(\.isPinned), "Core shows only pinned (\(core.count))")
+        check(core.map(\.id) == core.sorted(by: BrainModel.loadOrder).map(\.id), "Core is oldest first")
+        let size = brain.coreSize
+        check(size.chars == brain.core.reduce(0) { $0 + $1.content.count } && size.fit == size.count, "core size \(size.chars) chars, \(size.fit) of \(size.count) fit")
+        shot("core")
+        window(MemoryCards().environment(brain), 420, 700, dir.appending(path: "pin-core-list.png"))
+        brain.selected = m.id
+        window(MemoryCards().environment(brain), 420, 700, dir.appending(path: "pin-core-selected.png"))
+        window(EditMemorySheet(memory: brain.memory(m.id)!).environment(brain), 480, 360, dir.appending(path: "pin-edit.png"))
+        brain.topic = brain.memories.first?.category
+        check(!brain.coreOnly, "picking a topic leaves Core")
+        brain.topic = nil
+
+        // Unpin through the Edit sheet's toggle.
+        do { try await brain.edit(brain.memory(m.id)!, content: m.content, category: m.category, pinned: false) }
+        catch { say("FAILED unpin: \(error.localizedDescription)") }
+        check(brain.memory(m.id)?.isPinned == false, "unpinned through Edit")
+
+        // A Tidy merge that removes a pinned note moves its pin to the note it keeps.
+        let free = brain.memories.filter { !$0.isPinned && $0.category != "insight" }
+        if free.count >= 2 {
+            let (a, b) = (free[0], free[1])
+            try? await brain.setPinned(b, true)
+            if let s = TidySuggestion(["kind": "merge", "ids": [a.id, b.id], "reason": "test", "content": a.content, "category": a.category]) {
+                do { try await brain.apply(s) } catch { say("FAILED merge: \(error.localizedDescription)") }
+            }
+            check(brain.memory(a.id)?.isPinned == true && brain.memory(b.id) == nil, "a merge keeps the pin")
+            try? await brain.setPinned(brain.memory(a.id)!, false)
+        }
+
+        // Over the cap: AIs get the oldest pins that fit.
+        let test = BrainModel()
+        test.memories = (1...4).map { i in Memory(id: i, content: String(repeating: "x", count: 1900), category: i == 4 ? "insight" : "identity",
+                                                   source: "test", created_at: "2026-0\(i)-01T00:00:00.000Z", updated_at: nil, pinned: true) }
+        + [Memory(id: 9, content: String(repeating: "y", count: 1900), category: "goal", source: "test",
+                  created_at: "2026-09-01T00:00:00.000Z", updated_at: nil, pinned: true)]
+        let over = test.coreSize
+        check(over.count == 4 && over.chars == 7600 && over.fit == 3, "over the cap: \(over.fit) of \(over.count) fit, insights left out")
+        test.coreOnly = true
+        window(CoreHeader().environment(test), 420, 220, dir.appending(path: "pin-over.png"))
+        test.memories = test.memories.map { var m = $0; m.pinned = false; return m }
+        window(CoreHeader().environment(test), 420, 220, dir.appending(path: "pin-empty.png"))
+
+        say(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
+        say("SNAPSHOTS \(dir.path)")
+        exit(failures == 0 ? 0 : 1)
+    }
+
     /// BRAIN_TEST_LAYOUT=1 with BRAIN_TEST_SERVER=<a demo server>: draws the main window for each section.
     /// The map itself (a web view) doesn't draw off screen, so this checks the layout around it.
     static func runLayout(_ model: AppModel, _ brain: BrainModel) async {
@@ -592,6 +690,19 @@ enum Snapshot {
             }
             return memoriesSame && tasksSame
         }
+        // Pins: what Supabase had pinned arrives pinned; a Supabase without `pinned` arrives with nothing pinned.
+        let supaPinned = Set(supaM.filter { ($0.value["pinned"] as? Bool) == true }.keys)
+        let supaHasPins = supaM.values.contains { $0["pinned"] != nil }
+        say("stand-in Supabase \(supaHasPins ? "carries pinned (\(supaPinned.count) pinned)" : "has no pinned field")")
+        func pinsAsSupabase(_ who: String) async {
+            guard let md = try? await LocalBrain.shared.handle("GET", "api/memories", nil) else { return check(false, "\(who): pins readable") }
+            let m = ids(md, "memories")
+            let pinned = Set(m.filter { ($0.value["pinned"] as? Bool) == true }.keys)
+            check(!m.isEmpty && m.values.allSatisfy { $0["pinned"] is Bool }, "\(who): every memory on the server carries pinned")
+            check(pinned == supaPinned, supaHasPins
+                  ? "\(who): the \(supaPinned.count) pinned memories arrive pinned and the other \(supaM.count - supaPinned.count) unpinned (server has \(pinned.count) pinned)"
+                  : "\(who): a source without pinned arrives with nothing pinned (server has \(pinned.count) pinned)")
+        }
 
         // Move from the stand-in Supabase to person B
         clearKeychain()
@@ -611,6 +722,7 @@ enum Snapshot {
         check(MoveRecord.movedAt.map { abs($0.timeIntervalSinceNow) < 120 } ?? false && MoveRecord.canSwitchBack, "the switch date is saved and Switch Back is offered")
         check((move.claudeCode ?? "").hasPrefix("Test run"), "Claude Code is left alone on a test run")
         check(await sameAsSupabase(), "the server has every memory and to-do, same ids and same text")
+        await pinsAsSupabase("B")
         window(MoveToServerSheet(move: move).environment(model), 500, 760, dir.appending(path: "move-done.png"))
         await windowAfterTasks(SettingsView().environment(model), 520, 900, dir.appending(path: "settings-after-move.png"))
 
@@ -639,7 +751,11 @@ enum Snapshot {
         // A move that stopped halfway: person C already has the first 100 memories
         if let sc = try? await BrainServer.signIn(BrainServer.address(serverText)!, name: c[0], password: c[1]),
            let cb = sc.connectors["dashboard"].flatMap(LocalBrain.connectorBase) {
-            let first = supaM.keys.sorted().prefix(100).map { id in supaM[id]!.filter { MoveModel.memoryKeys.contains($0.key) } }
+            let first = supaM.keys.sorted().prefix(100).map { id -> [String: Any] in
+                var r = supaM[id]!.filter { MoveModel.memoryKeys.contains($0.key) }
+                r["pinned"] = (supaM[id]!["pinned"] as? Bool) ?? false     // as the move sends it
+                return r
+            }
             let (status, _) = (try? await LocalBrain.send("POST", "api/import", try JSONSerialization.data(withJSONObject: ["memories": first, "tasks": []] as [String: Any]), to: cb)) ?? (0, Data())
             check(status == 200, "half a move into C sent first")
         } else { check(false, "half a move into C sent first") }
@@ -649,6 +765,7 @@ enum Snapshot {
         check(resume.stage == .done && resume.error == nil, "a move that stopped halfway finishes")
         check(resume.total == supaM.count - 100 + supaT.count, "it sent only what was missing (\(resume.total))")
         check(await sameAsSupabase(), "C's Brain matches Supabase exactly")
+        await pinsAsSupabase("C")
         check(MoveRecord.switchBack(), "and switches back for the next run")
 
         say(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
@@ -759,6 +876,10 @@ enum Snapshot {
         check(webT.allSatisfy { id, r in ["title", "notes", "due", "priority", "done", "source"].allSatisfy { same(srvT[id]?[$0], r[$0]) }
                                         && ["created_at", "done_at"].allSatisfy { sameTime(srvT[id]?[$0], r[$0]) } },
               "every to-do matches")
+        let webPinned = Set(webM.filter { ($0.value["pinned"] as? Bool) == true }.keys)
+        let srvPinned = Set(srvM.filter { ($0.value["pinned"] as? Bool) == true }.keys)
+        check(!webPinned.isEmpty && srvPinned == webPinned && srvM.values.allSatisfy { $0["pinned"] is Bool },
+              "the website's \(webPinned.count) pinned memories arrive pinned and the other \(webM.count - webPinned.count) unpinned (server has \(srvPinned.count) pinned)")
         let gen = model.generation
         await windowAfterTasks(MoveToServerSheet(move: move).environment(model), 500, 820, dir.appending(path: "move-website-done.png"))
         check(model.generation > gen && model.connected, "the finish screen reloads the app from the server")
@@ -788,6 +909,8 @@ enum Snapshot {
     static func run(_ model: AppModel, _ brain: BrainModel) async {
         if ProcessInfo.processInfo.environment["BRAIN_TEST_MOVE"] == "website" { return await runWebsiteMove(model) }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_MOVE"] != nil { return await runServer(model) }
+        if ProcessInfo.processInfo.environment["BRAIN_TEST_PIN"] != nil,
+           localTest || ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil { return await runPin(model, brain) }
         if localTest, ProcessInfo.processInfo.environment["BRAIN_TEST_MIRROR"] != nil { return await runMirrorLocal(model, brain) }
         if localTest { return await runLocal(model, brain) }
         if ProcessInfo.processInfo.environment["BRAIN_TEST_MIRROR"] != nil, ProcessInfo.processInfo.environment["BRAIN_TEST_SERVER"] != nil {

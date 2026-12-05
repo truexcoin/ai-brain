@@ -16,7 +16,7 @@ import { z } from 'zod'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { Brain, MAX_MEMORIES } from './brain.ts'
-import type { Memory, Task } from './brain.ts'
+import type { Task } from './brain.ts'
 import type { Embedder } from './embed.ts'
 import { buildServer, dateSchema } from './mcp.ts'
 import { addressBucket, LABELS, Limiter, nameKey, People } from './people.ts'
@@ -41,8 +41,8 @@ const nameSchema = z.string().trim().min(1).max(40).regex(/^[\p{L}\p{N} .'_-]+$/
 const categorySchema = z.string().trim().min(1).max(40).regex(/^[\p{L}\p{N} _-]+$/u)
 const createSchema = z.object({ content: z.string().trim().min(1).max(2000), category: categorySchema.optional() })
 const patchSchema = z
-  .object({ content: z.string().trim().min(1).max(2000).optional(), category: categorySchema.optional() })
-  .refine((b) => b.content !== undefined || b.category !== undefined, 'Nothing to change.')
+  .object({ content: z.string().trim().min(1).max(2000).optional(), category: categorySchema.optional(), pinned: z.boolean().optional() })
+  .refine((b) => b.content !== undefined || b.category !== undefined || b.pinned !== undefined, 'Nothing to change.')
 const idSchema = z.coerce.number().int().positive()
 const taskCreateSchema = z.object({
   title: z.string().trim().min(1).max(300),
@@ -71,6 +71,7 @@ const importSchema = z.object({
     source: z.string().trim().min(1).max(60).transform((s) => s.toLowerCase()),
     created_at: isoSchema,
     updated_at: isoSchema,
+    pinned: z.boolean().optional(),
   })).max(500).default([]),
   tasks: z.array(z.object({
     id: z.number().int().positive().max(2 ** 31),
@@ -207,7 +208,7 @@ export function buildApp(cfg: Config) {
   app.get('/b/:key/api/search', requireKey, async (c) => {
     const q = (c.req.query('q') ?? '').slice(0, 200)
     const rows = await c.get('brain').search(q, 30)
-    return c.json({ results: rows.map((r) => ({ id: r.id, score: Math.round(r.similarity * 1000) / 1000 })) })
+    return c.json({ results: rows.map((r) => ({ id: r.id, score: Math.round(r.similarity * 1000) / 1000, pinned: r.pinned })) })
   })
 
   app.post('/b/:key/api/memories', small, requireKey, async (c) => {
@@ -223,7 +224,7 @@ export function buildApp(cfg: Config) {
     const id = idSchema.safeParse(c.req.param('id'))
     const body = patchSchema.safeParse(await readJson(c))
     if (!id.success || !body.success) return c.json({ error: 'invalid', message: 'Nothing valid to change.' }, 400)
-    const ok = await c.get('brain').update(id.data, body.data.content, body.data.category)
+    const ok = await c.get('brain').update(id.data, body.data.content, body.data.category, body.data.pinned)
     return ok ? c.json({ id: id.data }) : c.json({ error: 'not_found' }, 404)
   })
 
@@ -282,7 +283,7 @@ export function buildApp(cfg: Config) {
     if (brain.counts().memories + memories.length > MAX_MEMORIES) {
       return c.json({ error: 'full', message: `A Brain on this server holds up to ${MAX_MEMORIES} memories.` }, 409)
     }
-    const counts = await brain.import(memories as Memory[], tasks as Task[])
+    const counts = await brain.import(memories, tasks as Task[])
     if (!counts) return c.json({ error: 'conflict', message: 'This Brain changed while moving in, so nothing more was moved. Ask the person who runs the server for a fresh account.' }, 409)
     if (finish) brain.finishImport()
     log(`import ${memories.length} memories, ${tasks.length} tasks`)

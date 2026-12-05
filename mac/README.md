@@ -114,5 +114,8 @@ Debug builds only: `BRAIN_SNAPSHOT=1 BRAIN_TEST_CONNECTOR=<connector address>` r
 mode against that Brain without touching the Keychain, prints what worked (counts only, never memory
 text), and renders the setup and Tidy screens; add `BRAIN_TEST_NO_CLAUDE=1` to skip Claude.
 `BRAIN_SNAPSHOT=1 BRAIN_TEST_TOKEN=<app key>` renders every screen and widget size
-to PNGs in the app's temp folder. To use a local demo server, write its address into the app group's
+to PNGs in the app's temp folder.
+`BRAIN_SNAPSHOT=1 BRAIN_TEST_PIN=1 BRAIN_TEST_KEYCHAIN=1` checks Pin to Core end to end, with
+`BRAIN_TEST_SERVER=<a demo server>` (website mode) or `BRAIN_TEST_CONNECTOR=<a connector on this Mac>`;
+`BRAIN_TEST_PIN=unsupported` checks the pin controls stay hidden for a connector without `pinned`. To use a local demo server, write its address into the app group's
 defaults (`defaults write ~/Library/Group\ Containers/<team>.<bundle id>/Library/Preferences/<team>.<bundle id> server http://localhost:4747`).

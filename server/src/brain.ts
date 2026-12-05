@@ -5,15 +5,19 @@ import Database from 'better-sqlite3'
 import type { Embedder } from './embed.ts'
 
 // The same numbers as the Supabase connector (measured on gte-small, the model both use).
-export const MATCH_THRESHOLD = 0.8
+// Measured on gte-small: unrelated short queries score up to ~0.81 against a real Brain's notes
+// ("BRAIN SYSTEM TEST" against an ACT note), while true matches score 0.83 and up.
+export const MATCH_THRESHOLD = 0.85
 export const MATCH_SPREAD = 0.05
 export const DUPLICATE_THRESHOLD = 0.985
 export const LINK_THRESHOLD = 0.86
 export const LINKS_PER_MEMORY = 2
 /** The most memories one Brain holds here, so the map and search stay quick for everyone. */
 export const MAX_MEMORIES = 5000
+/** How long the core a no-query recall returns may be (about 1,500 tokens). */
+export const CORE_CHARS = 6000
 
-export type Memory = { id: number; content: string; category: string; source: string; created_at: string; updated_at: string }
+export type Memory = { id: number; content: string; category: string; source: string; created_at: string; updated_at: string; pinned: boolean }
 export type Scored = Memory & { similarity: number }
 export type Task = {
   id: number; title: string; notes: string | null; due: string | null; priority: number; done: boolean
@@ -38,7 +42,8 @@ create table if not exists memories (
   source text not null default 'unknown',
   created_at text not null,
   updated_at text not null,
-  embedding blob
+  embedding blob,
+  pinned integer not null default 0
 );
 create index if not exists memories_updated_idx on memories (updated_at desc);
 create virtual table if not exists memories_fts using fts5(body, tokenize = 'porter unicode61');
@@ -69,12 +74,27 @@ export function dot(a: ArrayLike<number>, b: ArrayLike<number>): number {
   return s
 }
 
-/** The query's words, as Postgres would keep them for to_tsquery('english', …). */
+/** The topic names a query could mean: the whole query and each word, as typed, singular and plural. */
+export function topicNames(q: string): Set<string> {
+  const whole = q.trim().toLowerCase()
+  const out = new Set<string>()
+  for (const w of [whole, ...(whole.match(/[\p{L}\p{N}]+/gu) ?? [])]) {
+    if (w.length < 3) continue
+    out.add(w); out.add(w.replace(/s$/, '')); out.add(w + 's')
+  }
+  return out
+}
+
+/** The query's words, as Postgres would keep them for plainto_tsquery('english', …). */
 function queryWords(q: string): string[] {
   return (q.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => !STOP.has(w))
 }
 
-type Row = Memory & { embedding: Buffer | null }
+const COLS = 'id, content, category, source, created_at, updated_at, pinned'
+type Raw = Omit<Memory, 'pinned'> & { pinned: number }
+type Row = Raw & { embedding: Buffer | null }
+const toMemory = (r: Raw): Memory => ({ id: r.id, content: r.content, category: r.category, source: r.source,
+  created_at: r.created_at, updated_at: r.updated_at, pinned: !!r.pinned })
 
 export class Brain {
   readonly db: Database.Database
@@ -88,7 +108,20 @@ export class Brain {
     this.db.pragma('journal_mode = WAL')
     this.db.pragma('foreign_keys = ON')
     this.db.exec(SCHEMA)
+    this.migrate()
     this.embedder = embedder
+  }
+
+  /** Brain files made before a column existed get it here (they live on the server; nothing is lost). */
+  private migrate() {
+    const cols = (this.db.prepare('pragma table_info(memories)').all() as { name: string }[]).map((c) => c.name)
+    if (cols.includes('pinned')) return
+    try {
+      this.db.exec('alter table memories add column pinned integer not null default 0')
+    } catch (e) {
+      // Another process got there first.
+      if (!/duplicate column/i.test(String(e))) throw e
+    }
   }
 
   close() { this.db.close() }
@@ -113,30 +146,38 @@ export class Brain {
   }
 
   private memory(id: number): Memory | undefined {
-    return this.db.prepare('select id, content, category, source, created_at, updated_at from memories where id = ?').get(id) as Memory | undefined
+    const r = this.db.prepare(`select ${COLS} from memories where id = ?`).get(id) as Raw | undefined
+    return r && toMemory(r)
   }
 
   // ------------------------------------------------------------------------------------------
   // Memories
 
-  /** Matches by meaning OR by keyword, best first. Empty when the query has no words or nothing matches. */
+  /**
+   * Memories close by meaning, holding every query word (stemmed, stop words aside) or holding the
+   * whole query, best first. Empty when the query has no words or nothing matches: no near misses.
+   */
   async search(query: string, limit: number): Promise<Scored[]> {
     const q = query.trim()
     if ((q.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).length === 0) return []
     await this.backfill()
     const vec = await this.embedder(q)
-    const rows = this.db.prepare('select id, content, category, source, created_at, updated_at, embedding from memories').all() as Row[]
+    const rows = this.db.prepare(`select ${COLS}, embedding from memories`).all() as Row[]
     // Keyword matches (FTS5 with the porter stemmer stands in for Postgres's English full-text search).
     const words = queryWords(q)
     const rank = new Map<number, number>()
     if (words.length) {
-      const match = words.map((w) => `"${w.replace(/"/g, '""')}"`).join(' OR ')
+      // Every word must be there (as plainto_tsquery ANDs them): one shared word isn't a match.
+      const match = words.map((w) => `"${w.replace(/"/g, '""')}"`).join(' AND ')
       const hits = this.db.prepare('select rowid as id, bm25(memories_fts) as r from memories_fts where memories_fts match ?').all(match) as { id: number; r: number }[]
       // bm25 is negative (better is lower); squeeze it into 0..0.1, about where ts_rank sits.
       const best = Math.min(...hits.map((h) => h.r), -1e-9)
       for (const h of hits) rank.set(h.id, 0.1 * (h.r / best))
     }
     const needle = q.toLowerCase()
+    // A topic named in the query finds its topic ("cars", "car" or "what car do I drive" finds category
+    // cars; "what school do I go to" finds school).
+    const topics = topicNames(q)
     const scored = rows.map((r) => {
       const v = fromBlob(r.embedding)
       return { r, sim: v ? dot(v, vec) : 0 }
@@ -144,11 +185,10 @@ export class Brain {
     const top = Math.max(...scored.map((s) => s.sim), 0)
     const floor = Math.max(MATCH_THRESHOLD, top - MATCH_SPREAD)
     return scored
-      .filter(({ r, sim }) => sim >= floor || rank.has(r.id) || r.content.toLowerCase().includes(needle))
+      .filter(({ r, sim }) => sim >= floor || rank.has(r.id) || r.content.toLowerCase().includes(needle) || topics.has(r.category))
       .sort((a, b) => (b.sim + (rank.get(b.r.id) ?? 0)) - (a.sim + (rank.get(a.r.id) ?? 0)))
       .slice(0, limit)
-      .map(({ r, sim }) => ({ id: r.id, content: r.content, category: r.category, source: r.source,
-        created_at: r.created_at, updated_at: r.updated_at, similarity: sim }))
+      .map(({ r, sim }) => ({ ...toMemory(r), similarity: sim }))
   }
 
   async save(content: string, category: string | undefined, source: string | undefined): Promise<SaveResult> {
@@ -170,18 +210,27 @@ export class Brain {
     return { saved: true, id }
   }
 
-  /** Changes a memory's text (and re-embeds it) and/or its category. False if there is no such memory. */
-  async update(id: number, content: string | undefined, category: string | undefined): Promise<boolean> {
+  /**
+   * Changes a memory's text (and re-embeds it), its category and/or whether it's pinned. False if
+   * there is no such memory. Pinning alone leaves updated_at as it was: the fact didn't change.
+   */
+  async update(id: number, content: string | undefined, category: string | undefined, pinned?: boolean): Promise<boolean> {
     const m = this.memory(id)
     if (!m) return false
     this.changed()
     const fact = content?.trim()
     const cat = category?.toLowerCase() ?? m.category
+    // coalesce keeps whatever pin is there at write time: an AI's edit mid-way through the user's
+    // pinning (the embedder can take a moment) must not put the old value back.
+    const pin = pinned === undefined ? null : (pinned ? 1 : 0)
     if (fact) {
       const vec = await this.embedder(fact)
-      this.db.prepare('update memories set content = ?, embedding = ?, category = ?, updated_at = ? where id = ?').run(fact, toBlob(vec), cat, now(), id)
+      this.db.prepare('update memories set content = ?, embedding = ?, category = ?, pinned = coalesce(?, pinned), updated_at = ? where id = ?').run(fact, toBlob(vec), cat, pin, now(), id)
+    } else if (category !== undefined) {
+      this.db.prepare('update memories set category = ?, pinned = coalesce(?, pinned), updated_at = ? where id = ?').run(cat, pin, now(), id)
     } else {
-      this.db.prepare('update memories set category = ?, updated_at = ? where id = ?').run(cat, now(), id)
+      this.db.prepare('update memories set pinned = coalesce(?, pinned) where id = ?').run(pin, id)
+      return true
     }
     this.setFts(id, fact || m.content, cat)
     return true
@@ -193,15 +242,21 @@ export class Brain {
     return ok
   }
 
-  /** Recall with no query: the core profile (identity, preference), then the most recent others. */
-  core(): Memory[] {
-    return this.db.prepare(`select id, content, category, source, created_at, updated_at from memories
-      where category in ('identity', 'preference') order by id`).all() as Memory[]
+  /** Recall with no query: the memories the user pinned (never insights), oldest first. */
+  pinnedCore(): Memory[] {
+    return (this.db.prepare(`select ${COLS} from memories where pinned and category <> 'insight'
+      order by created_at, id`).all() as Raw[]).map(toMemory)
   }
 
-  recent(limit: number, skipCore: boolean): Memory[] {
-    return this.db.prepare(`select id, content, category, source, created_at, updated_at from memories
-      ${skipCore ? "where category not in ('identity', 'preference')" : ''} order by updated_at desc limit ?`).all(limit) as Memory[]
+  /** Until anything is pinned: who the user is, then how they want the AI to respond. */
+  profileCore(): Memory[] {
+    return (this.db.prepare(`select ${COLS} from memories where category in ('identity', 'preference')
+      order by case category when 'identity' then 0 else 1 end, created_at, id`).all() as Raw[]).map(toMemory)
+  }
+
+  /** Each category and how many memories it holds, biggest first. */
+  topics(): { category: string; n: number }[] {
+    return this.db.prepare('select category, count(*) as n from memories group by category order by n desc, category').all() as { category: string; n: number }[]
   }
 
   /** The dashboard's map: each memory's place (its meaning squeezed onto a flat map) and the close pairs. */
@@ -212,7 +267,7 @@ export class Brain {
   }
 
   private buildMap(): { memories: (Memory & { x: number; y: number })[]; links: [number, number, number][] } {
-    const rows = this.db.prepare('select id, content, category, source, created_at, updated_at, embedding from memories order by updated_at desc').all() as Row[]
+    const rows = this.db.prepare(`select ${COLS}, embedding from memories order by updated_at desc`).all() as Row[]
     const withVec = rows.filter((r) => r.embedding !== null)
     const flat = withVec.map((r) => fromBlob(r.embedding)!)
     const vecs = flat.map((v) => Array.from(v))
@@ -248,8 +303,7 @@ export class Brain {
     return {
       memories: rows.map((r) => {
         const [x, y] = pos.get(r.id) ?? [0, 0]
-        return { id: r.id, content: r.content, category: r.category, source: r.source, created_at: r.created_at,
-          updated_at: r.updated_at, x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000 }
+        return { ...toMemory(r), x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000 }
       }),
       links,
     }
@@ -326,18 +380,18 @@ export class Brain {
   }
 
   /** Null if the Brain changed while the notes were being embedded (then nothing is written). */
-  async import(memories: Memory[], tasks: Task[]): Promise<{ memories: number; tasks: number } | null> {
+  async import(memories: (Omit<Memory, 'pinned'> & { pinned?: boolean })[], tasks: Task[]): Promise<{ memories: number; tasks: number } | null> {
     // Embed first (slow), then write everything in one transaction.
     const vecs: Float32Array[] = []
     for (const m of memories) vecs.push(await this.embedder(m.content))
-    const insertM = this.db.prepare('insert into memories (id, content, category, source, created_at, updated_at, embedding) values (?, ?, ?, ?, ?, ?, ?)')
+    const insertM = this.db.prepare('insert into memories (id, content, category, source, created_at, updated_at, embedding, pinned) values (?, ?, ?, ?, ?, ?, ?, ?)')
     const insertT = this.db.prepare('insert into tasks (id, title, notes, due, priority, done, done_at, source, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     const ok = this.db.transaction(() => {
       // Checked again here, after the slow embedding, with nothing able to run in between.
       if (!this.importOpen() || memories.some((m) => this.hasMemoryId(m.id)) || tasks.some((t) => this.hasTaskId(t.id))) return false
       this.db.prepare("insert into meta (k, v) values ('import', 'open') on conflict (k) do nothing").run()
       memories.forEach((m, i) => {
-        insertM.run(m.id, m.content, m.category, m.source, m.created_at, m.updated_at, toBlob(vecs[i]))
+        insertM.run(m.id, m.content, m.category, m.source, m.created_at, m.updated_at, toBlob(vecs[i]), m.pinned ? 1 : 0)
         this.setFts(m.id, m.content, m.category)
       })
       for (const t of tasks) {

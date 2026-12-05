@@ -31,6 +31,7 @@ const state = {
   byId: new Map(),
   links: [],
   topic: null,
+  core: false,        // the Core filter: what every AI loads first
   query: '',
   results: null,      // Map id -> score while a search is showing
   sort: 'recent',
@@ -64,6 +65,30 @@ async function api(path, { method = 'GET', body } = {}) {
 function isMemory(m) {
   return m && Number.isInteger(m.id) && typeof m.content === 'string' && typeof m.category === 'string' &&
     typeof m.source === 'string' && Number.isFinite(m.x) && Number.isFinite(m.y)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Core: the memories the user pins, which every AI loads at the start of a chat. Older connectors
+// don't send `pinned`, so the pin controls only show when the memories carry it.
+
+const CORE_CHARS = 6000
+const pinsOn = () => state.memories.some((m) => typeof m.pinned === 'boolean')
+const isPinned = (m) => m?.pinned === true
+/** Pinned memories in the order AIs load them (oldest first). Insights never load first. */
+function coreList() {
+  return state.memories.filter((m) => isPinned(m) && m.category !== 'insight')
+    .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.id - b.id)
+}
+/** How the core adds up: characters, and how many pins fit under the cap (AIs stop at the first that won't). */
+function coreSize() {
+  const list = coreList()
+  let chars = 0, fit = 0, full = false
+  for (const m of list) {
+    chars += m.content.length
+    if (!full && chars <= CORE_CHARS) fit++
+    else full = true
+  }
+  return { count: list.length, chars, fit }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -173,6 +198,7 @@ async function load({ bornIds = [], flashId = null, quiet = false, bornDelay = 0
   $('demo-badge').hidden = !r.data.demo
   if (state.selected !== null && !state.byId.has(state.selected)) state.selected = null
   if (state.topic !== null && !state.memories.some((m) => m.category === state.topic)) setTopic(null, { render: false })
+  if (state.core && !pinsOn()) state.core = false
 
   // Memories saved elsewhere (Claude, ChatGPT) since the last look get a birth on the map.
   const arrived = state.loaded ? state.memories.filter((m) => !before.has(m.id)).map((m) => m.id) : []
@@ -233,9 +259,44 @@ function topicCounts() {
 function renderChips() {
   const box = $('chips')
   box.replaceChildren(
-    chip('All', state.memories.length, null, state.topic === null),
+    chip('All', state.memories.length, null, state.topic === null && !state.core),
+    ...(pinsOn() ? [coreChip()] : []),
     ...topicCounts().map(([cat, n]) => chip(cat, n, cat, state.topic === cat)),
   )
+}
+
+/** The Core filter, beside All: the pinned memories every AI loads first. */
+function coreChip() {
+  const b = document.createElement('button')
+  b.type = 'button'
+  b.className = 'chip chip--core'
+  b.setAttribute('aria-pressed', String(state.core))
+  const count = document.createElement('span')
+  count.className = 'chip__n'
+  count.textContent = String(state.memories.filter(isPinned).length)
+  b.append(pinIcon('chip__pin'), span('', 'Core'), count)
+  b.addEventListener('click', () => setCore(!state.core))
+  return b
+}
+
+function setCore(on) {
+  state.core = on
+  if (on && state.topic !== null) { state.topic = null; map.setTopic(null) }
+  renderChips()
+  renderList({ enter: true })
+}
+
+/** A small pin, drawn (never markup from the Brain). */
+function pinIcon(cls) {
+  const NS = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(NS, 'svg')
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('aria-hidden', 'true')
+  svg.setAttribute('class', cls)
+  const path = document.createElementNS(NS, 'path')
+  path.setAttribute('d', 'M9 3h6l-1 6 4 4H6l4-4zM12 13v8')
+  svg.append(path)
+  return svg
 }
 
 function chip(label, n, cat, pressed) {
@@ -255,11 +316,12 @@ function chip(label, n, cat, pressed) {
   count.className = 'chip__n'
   count.textContent = String(n)
   b.append(name, count)
-  b.addEventListener('click', () => setTopic(state.topic === cat ? null : cat))
+  b.addEventListener('click', () => setTopic(state.topic === cat && !state.core ? null : cat))
   return b
 }
 
 function setTopic(cat, { render = true } = {}) {
+  state.core = false
   state.topic = cat
   map.setTopic(cat)
   if (render) { renderChips(); renderList({ enter: true }) }
@@ -293,12 +355,42 @@ function visibleMemories() {
     items = [...items].sort((a, b) => a.category.localeCompare(b.category) || b.updated_at.localeCompare(a.updated_at))
   }
   if (state.topic !== null) items = items.filter((m) => m.category === state.topic)
+  if (state.core) {
+    // The order AIs load them in (oldest first), unless a search is ranking them.
+    items = items.filter(isPinned)
+    if (state.results === null) items = [...items].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.id - b.id)
+  }
   return items
+}
+
+/** The note above the Core list: what it is, and how big it is against the cap. */
+function renderCore() {
+  const box = $('core')
+  box.hidden = !state.core
+  document.querySelector('#tab-memories .panel__title').textContent = state.core ? 'Core' : 'Memories'
+  if (!state.core) return
+  const { count, chars, fit } = coreSize()
+  const tokens = Math.round(Math.min(chars, CORE_CHARS) / 4)
+  $('core-size').textContent = count
+    ? `${chars.toLocaleString()} of ${CORE_CHARS.toLocaleString()} characters, about ${tokens.toLocaleString()} of 1,500 tokens.`
+    : 'Nothing pinned yet.'
+  const meter = $('core-meter')
+  meter.hidden = !count
+  meter.querySelector('i').style.setProperty('--v', String(Math.min(1, chars / CORE_CHARS)))
+  meter.classList.toggle('is-over', chars > CORE_CHARS)
+  const insights = state.memories.filter((m) => isPinned(m) && m.category === 'insight').length
+  const notes = []
+  if (!count) notes.push('Until you pin something, every AI starts with your identity and preference memories. Select a memory and choose Pin to Core.')
+  if (count > fit) notes.push(`That's over the limit, so AIs get the oldest ${fit} and leave out ${count - fit}. Unpin some to make room.`)
+  if (insights) notes.push(`Insights never load first, so ${insights === 1 ? 'the pinned insight is' : `the ${insights} pinned insights are`} left out.`)
+  $('core-note').textContent = notes.join(' ')
+  $('core-note').hidden = !notes.length
 }
 
 function renderList({ enter = false } = {}) {
   const list = $('list')
   const items = visibleMemories()
+  renderCore()
   list.classList.toggle('is-entering', enter && !reducedMotion)
   list.replaceChildren(...items.map((m, i) => card(m, i)))
 
@@ -311,6 +403,9 @@ function renderList({ enter = false } = {}) {
     } else if (state.results !== null) {
       $('empty-title').textContent = 'Nothing matches'
       $('empty-text').textContent = 'Try other words, or clear the search.'
+    } else if (state.core) {
+      $('empty-title').textContent = 'Your Core is empty'
+      $('empty-text').textContent = 'Pick All, select a memory you want every AI to know, and choose Pin to Core.'
     } else {
       $('empty-title').textContent = 'Nothing in this topic'
       $('empty-text').textContent = 'Pick All to see every memory.'
@@ -343,6 +438,12 @@ function card(m, i) {
   const top = span('card__top')
   const cat = span('card__cat', m.category)
   top.append(cat)
+  if (isPinned(m)) {
+    const pin = span('card__pin')
+    pin.append(pinIcon(''), span('', 'Core'))
+    pin.title = 'Pinned to Core'
+    top.append(pin)
+  }
   if (state.results?.has(m.id)) {
     const score = state.results.get(m.id)
     const pct = Math.round(Math.max(0, Math.min(1, (score - 0.75) / 0.25)) * 100)
@@ -367,7 +468,14 @@ function card(m, i) {
   actions.className = 'card__actions'
   const edit = button('Edit', 'btn btn--ghost btn--small', () => startEdit(m.id))
   const forget = button('Forget', 'btn btn--danger btn--small', () => armForget(forget, m.id))
-  actions.append(edit, forget)
+  actions.append(edit)
+  // Insights never load first, so they can't be pinned (one pinned elsewhere can still be unpinned).
+  if (pinsOn() && (isPinned(m) || m.category !== 'insight')) {
+    const pin = button(isPinned(m) ? 'Unpin' : 'Pin to Core', 'btn btn--ghost btn--small', () => setPinned(m.id, !isPinned(m), pin))
+    pin.setAttribute('aria-pressed', String(isPinned(m)))
+    actions.append(pin)
+  }
+  actions.append(forget)
   li.append(actions)
   if (isSelected) {
     const rel = related(m.id)
@@ -469,6 +577,24 @@ function flash(id) {
   el.scrollIntoView({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' })
 }
 
+async function setPinned(id, on, btn) {
+  if (btn) btn.disabled = true
+  const r = await api(`/memories/${id}`, { method: 'PATCH', body: { pinned: on } }).catch(() => null)
+  if (!r?.ok) {
+    if (btn) btn.disabled = false
+    toast(r?.status === 404 ? 'This memory was forgotten somewhere else.' : `Couldn't ${on ? 'pin' : 'unpin'} it. Check your connection and try again.`, { error: true })
+    return false
+  }
+  await load({ quiet: true })
+  if (state.byId.has(id) && cardEl(id)) {
+    select(id)
+    cardEl(id).querySelector('.card__actions [aria-pressed]')?.focus({ preventScroll: true })
+  }
+  const { chars } = coreSize()
+  toast(on ? (chars > CORE_CHARS ? `Pinned #${id}. Your Core is over 6,000 characters, so AIs leave the newest pins out.` : `Pinned #${id} to Core`) : `Unpinned #${id}`)
+  return true
+}
+
 // ---------------------------------------------------------------------------------------------
 // Edit
 
@@ -503,6 +629,15 @@ function startEdit(id) {
   const err = document.createElement('p')
   err.className = 'sheet__error'
   err.setAttribute('role', 'alert')
+  let pinBox = null
+  const pinRow = document.createElement('label')
+  if (pinsOn() && (isPinned(m) || m.category !== 'insight')) {
+    pinRow.className = 'edit__pin'
+    pinBox = document.createElement('input')
+    pinBox.type = 'checkbox'
+    pinBox.checked = isPinned(m)
+    pinRow.append(pinBox, document.createTextNode('Pin to Core'))
+  }
   const row = document.createElement('div')
   row.className = 'card__actions'
   row.style.display = 'flex'
@@ -512,7 +647,7 @@ function startEdit(id) {
   save.className = 'btn btn--primary btn--small'
   save.textContent = 'Save Changes'
   row.append(cancel, save)
-  form.append(label, area, catLabel, cat, err, row)
+  form.append(label, area, catLabel, cat, ...(pinBox ? [pinRow] : []), err, row)
   form.addEventListener('submit', async (e) => {
     e.preventDefault()
     const content = area.value.trim()
@@ -522,6 +657,7 @@ function startEdit(id) {
     const patch = {}
     if (content !== m.content) patch.content = content
     if (category !== m.category) patch.category = category
+    if (pinBox && pinBox.checked !== isPinned(m)) patch.pinned = pinBox.checked
     if (!Object.keys(patch).length) { cancelEdit(); return }
     save.disabled = true
     save.textContent = 'Saving…'
@@ -1389,6 +1525,14 @@ function removesText(list) {
   return `Applying all of them removes ${n} ${n === 1 ? 'memory' : 'memories'} (merged into another or forgotten). `
 }
 
+/** A merge keeps the first note: if a note merged away was pinned, the kept one takes the pin. */
+function carryPin(s, body) {
+  if (s.kind === 'merge' && pinsOn() && !isPinned(state.byId.get(s.ids[0])) && s.ids.slice(1).some((id) => isPinned(state.byId.get(id)))) {
+    body.pinned = true
+  }
+  return body
+}
+
 function validFix(s) {
   return s && ['merge', 'update', 'forget'].includes(s.kind) && Array.isArray(s.ids) && s.ids.length > 0 &&
     s.ids.every((id) => Number.isInteger(id) && state.byId.has(id)) && typeof s.reason === 'string' &&
@@ -1454,6 +1598,7 @@ async function applyFix(s, li) {
   if (s.kind === 'merge' || s.kind === 'update') {
     const body = { content: s.content }
     if (s.category) body.category = s.category
+    carryPin(s, body)
     const r = await api(`/memories/${keep}`, { method: 'PATCH', body }).catch(() => null)
     ok = !!r?.ok
     if (ok && s.kind === 'update') map.ping(keep)
@@ -1673,7 +1818,7 @@ Please list every lasting fact you know or remember about me, from your saved me
 - anything else you'd want to know to help me well
 
 Rules:
-- One fact per item, written as one short sentence in the third person, starting with my name if you know it (for example: "Jordan plays bass in a band.").
+- One fact per item, written as one short sentence (under 300 characters) in the third person, starting with my name if you know it (for example: "Jordan plays bass in a band.").
 - Only things that will stay true for months. Skip one-off details from single chats.
 - Never include passwords, API keys, account or card numbers, or other secrets.
 - Give each fact a short lowercase topic. Use these when they fit: ${topics}.
@@ -2158,7 +2303,7 @@ async function applyTidyRound(found, changes) {
     const change = { kind: s.kind, reason: s.reason, before, after: null, deleted: [] }
     if (s.kind !== 'forget') {
       const after = { content: s.content, category: s.category || before[0].category }
-      const r = await api(`/memories/${keep}`, { method: 'PATCH', body: after }).catch(() => null)
+      const r = await api(`/memories/${keep}`, { method: 'PATCH', body: carryPin(s, { ...after }) }).catch(() => null)
       if (!r?.ok) { failed++; continue }
       change.after = after
     }

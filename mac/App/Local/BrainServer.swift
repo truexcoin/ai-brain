@@ -322,7 +322,11 @@ final class MoveModel {
                 let m = try JSONSerialization.jsonObject(with: try await get("api/memories")) as? [String: Any]
                 let t = try JSONSerialization.jsonObject(with: try await get("api/tasks?show=all")) as? [String: Any]
                 guard let mr = m?["memories"] as? [[String: Any]], let tr = t?["tasks"] as? [[String: Any]] else { throw BrainError.server("shape") }
-                memories = mr.map { row in Dictionary(uniqueKeysWithValues: Self.memoryKeys.map { ($0, row[$0] ?? NSNull()) }) }
+                memories = mr.map { row in
+                    var m = Dictionary(uniqueKeysWithValues: Self.memoryKeys.map { ($0, row[$0] ?? NSNull()) })
+                    m["pinned"] = (row["pinned"] as? Bool) ?? false  // older connectors have no pins
+                    return m
+                }
                 tasks = tr.map { row in Dictionary(uniqueKeysWithValues: Self.taskKeys.map { ($0, row[$0] ?? NSNull()) }) }
             } catch BrainError.signedOut where fromWebsite {
                 throw failed("Your Brain website signed this Mac out. Sign in to it again, then try once more.")

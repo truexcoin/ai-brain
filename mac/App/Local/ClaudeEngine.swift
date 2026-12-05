@@ -405,15 +405,16 @@ enum Prompts {
     """
 
     static let tidy = """
-    You help keep the user's Brain tidy: a personal memory store that their AI assistants (Claude, ChatGPT and others) write notes into. Each note should be one lasting fact about the user, written as a short clear sentence, under the right topic.
+    You help keep the user's Brain tidy: a personal memory store that their AI assistants (Claude, ChatGPT and others) write notes into. Each note should be one lasting fact about the user, written as a short clear sentence (under 300 characters), under the right topic.
 
     Review all the notes and suggest at most 12 improvements, most valuable first:
-    - "merge": two or more notes say the same thing or belong together. Give the ids (the first id is kept) and one well-written replacement that keeps every fact from all of them.
+    - "merge": two or more notes state the same fact (true duplicates). Give the ids (the first id is kept) and one well-written replacement that keeps every detail from all of them, about as long as the longest of them.
     - "update": a note is unclear, badly worded, outdated by a newer note, or under the wrong topic. Give the one id, the improved text, and a topic.
     - "forget": a note is not a lasting fact about the user (a test entry, a one-off chat detail) or is fully covered by another note. Give the ids.
 
     Rules:
     - Never invent or change facts. Rewording, merging and moving topics only.
+    - Merge only notes that state the same fact. Never combine different facts on one topic into one note, even when they're about the same person, project or subject: leave them as separate notes.
     - For contradictions, keep the most recently saved fact.
     - Topics are short lowercase words like the ones already in use. Reuse existing topics where they fit.
     - For "forget", set content and category to empty strings. For "merge" and "update", set category to the topic the result belongs to.
@@ -444,7 +445,7 @@ enum Prompts {
     You get the user's own messages from their chats with that assistant, newest first, and sometimes the assistant's saved memories or the user's custom instructions. Pick out lasting facts about the user.
 
     Rules:
-    - One fact per item, written as one short sentence in the third person, starting with the user's name if you know it (for example: "Jordan plays bass in a band.").
+    - One fact per item, written as one short sentence (under 300 characters) in the third person, starting with the user's name if you know it (for example: "Jordan plays bass in a band.").
     - Only things that will stay true for months: who they are, the people in their life, their work or school, projects, goals, interests, health they chose to share, and how they like an assistant to answer.
     - Skip one-off requests and questions (a piece of homework, a recipe, a bug) unless they show a lasting project or interest.
     - When messages disagree, the newest wins.
@@ -462,7 +463,7 @@ enum Prompts {
     You get files from the user's Mac, newest first, each in a <file> tag with its path and the date it last changed. There may also be the user's own messages from chats with another AI assistant, and that assistant's saved memories. Files are not like chats: many were written by other people (articles, handouts, forms, downloads, code) or are about other things. Pick out only lasting facts that are clearly about the user, for example from their own notes, CV, plans, projects or writing.
 
     Rules:
-    - One fact per item, written as one short sentence in the third person, starting with the user's name if you know it (for example: "Jordan plays bass in a band.").
+    - One fact per item, written as one short sentence (under 300 characters) in the third person, starting with the user's name if you know it (for example: "Jordan plays bass in a band.").
     - Only facts clearly about the user: who they are, the people in their life, their work or school, projects, goals, interests, health they chose to share, and how they like an assistant to answer. Never general facts from a file, and never facts about someone else unless they show the user's relationship to them.
     - If you can't tell that a file is about the user, take nothing from it. It's normal to return few facts or none.
     - Only things that will stay true for months. When sources disagree, the newest wins.
@@ -488,7 +489,7 @@ enum Prompts {
     You get the text of web pages the user linked in their own chat messages or files, each in a <page> tag with a number and address. Most of these pages are not about the user (articles, docs, shops, videos). Pick out only lasting facts about the user that a page makes clear, for example: their own website or portfolio, a project or app they built, a club or team they're on, a product they own, a course they're taking.
 
     Rules:
-    - One fact per item, written as one short sentence in the third person, starting with the user's name if the notes or just-found facts give it.
+    - One fact per item, written as one short sentence (under 300 characters) in the third person, starting with the user's name if the notes or just-found facts give it.
     - Only facts about the user, never general facts from the page.
     - Skip anything already in the notes or the just-found facts, even if worded differently. If a page doesn't clearly involve the user, take nothing from it. It's normal to return very few facts or none.
     - Set page to the number of the page the fact comes from.
@@ -512,8 +513,8 @@ enum Prompts {
     static let tidyAll = tidy.replacingOccurrences(
         of: "Review all the notes and suggest at most 12 improvements, most valuable first:",
         with: "The user asked for a full clean-up of their whole Brain. Go through every note, from the first to the last, "
-            + "and suggest every improvement it needs, up to 40, most valuable first: every duplicate, every set of notes that "
-            + "belong together, every unclear or outdated note and every note under the wrong topic. Each note may appear in "
+            + "and suggest every improvement it needs, up to 40, most valuable first: every duplicate, every unclear or outdated "
+            + "note and every note under the wrong topic. Each note may appear in "
             + "at most one suggestion. If there are more than 40, the rest are found in the next pass:")
     static let tidyAllLimit = 40
 
@@ -570,6 +571,14 @@ enum Prompts {
         return Array(out.prefix(max))
     }
 
+    /// A memory's text: the connector takes up to 2,000 characters. A longer one is skipped, never cut.
+    static let memoryMax = 2000
+
+    /// A merge of true duplicates is about as long as the longest note it replaces: at most 1.2 times it, plus 40.
+    static func mergeFits(_ content: String, _ merged: [String]) -> Bool {
+        Double(content.count) <= Double(merged.map(\.count).max() ?? 0) * 1.2 + 40
+    }
+
     /// Keeps only suggestions that make sense against the memories as they are now.
     static func checkSuggestions(_ raw: [Any], memories: [[String: Any]], limit: Int = 12) -> [[String: Any]] {
         let byId = Dictionary(memories.compactMap { m in (m["id"] as? Int).map { ($0, m) } }, uniquingKeysWith: { a, _ in a })
@@ -579,13 +588,15 @@ enum Prompts {
             let kind = s["kind"] as? String ?? ""
             let ids = ints(s["ids"], known: Set(byId.keys), max: 50)
             let reason = String(squash(s["reason"]).prefix(300))
-            var content = String(squash(s["content"]).prefix(2000))
+            var content = squash(s["content"])     // too long is skipped below, never cut
             var category = String((s["category"] as? String ?? "").trimmingCharacters(in: .whitespaces).lowercased().prefix(40))
             switch kind {
             case "merge":
-                guard ids.count >= 2, !content.isEmpty, category.wholeMatch(of: topic) != nil else { continue }
+                guard ids.count >= 2, !content.isEmpty, content.count <= memoryMax, category.wholeMatch(of: topic) != nil else { continue }
+                // Only true duplicates: different facts squeezed into one note come out much longer.
+                guard mergeFits(content, ids.map { squash(byId[$0]?["content"]) }) else { continue }
             case "update":
-                guard ids.count == 1, !content.isEmpty, category.wholeMatch(of: topic) != nil else { continue }
+                guard ids.count == 1, !content.isEmpty, content.count <= memoryMax, category.wholeMatch(of: topic) != nil else { continue }
                 if content == byId[ids[0]]?["content"] as? String && category == byId[ids[0]]?["category"] as? String { continue }
             case "forget":
                 guard !ids.isEmpty else { continue }

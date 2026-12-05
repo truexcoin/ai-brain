@@ -270,10 +270,24 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .card__text { margin: 0; font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
 .card__meta { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 8px; color: var(--ink-3); font: 12px var(--font-mono); }
 
-.card__actions { display: none; gap: 8px; margin-top: 12px; }
+.card__pin { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 2px 8px 2px 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); color: var(--ink-2); font-size: 11px; font-weight: 650; }
+.card__pin svg, .chip__pin { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.card__score + .card__pin, .card__pin + .card__score { margin-left: 0; }
+.chip--core .chip__pin { color: var(--accent-2); }
+
+.core { margin: 0 var(--pad) 12px; padding: 12px 14px; border: 1px solid var(--line-2); border-radius: var(--radius); background: var(--glass); }
+.core__lead { margin: 0; font-size: 14px; line-height: 1.45; color: var(--ink); }
+.core__size { display: flex; align-items: center; gap: 10px; margin: 10px 0 0; color: var(--ink-2); font-size: 13px; font-variant-numeric: tabular-nums; }
+.core__meter { flex: none; width: 72px; }
+.core__meter.is-over > i { background: var(--danger); }
+.core__note { margin: 8px 0 0; color: var(--ink-3); font-size: 13px; line-height: 1.45; }
+
+.card__actions { display: none; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .card.is-selected .card__actions { display: flex; animation: card-in var(--dur-2) var(--ease-out); }
 
 .edit { display: grid; gap: 10px; margin-top: 2px; }
+.edit__pin { display: inline-flex; align-items: center; gap: 8px; min-height: var(--tap); color: var(--ink-2); font-size: 14px; cursor: pointer; }
+.edit__pin input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
 .input, .edit textarea, .field textarea {
   width: 100%; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: 12px;
   background: rgba(0, 0, 0, 0.25); line-height: 1.45; resize: vertical;

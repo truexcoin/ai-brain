@@ -128,6 +128,7 @@ struct SideMenu: View {
                 ScrollView {
                     VStack(spacing: 2) {
                         topicRow(nil, "All", count: brain.memories.count)
+                        if brain.pinsSupported { coreRow }
                         ForEach(brain.topics, id: \.name) { t in topicRow(t.name, t.name.capitalized, count: t.count) }
                     }
                     .padding(.horizontal, 10).padding(.bottom, 12)
@@ -163,9 +164,35 @@ struct SideMenu: View {
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
-    private func topicRow(_ name: String?, _ title: String, count: Int) -> some View {
-        let on = brain.topic == name && model.pane == .memories
+    /// Core: the pinned memories every AI loads first.
+    private var coreRow: some View {
+        let on = brain.coreOnly && model.pane == .memories
         return Button {
+            brain.coreOnly = true
+            model.pane = .memories
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "pin.fill").font(.system(size: 10, weight: .semibold)).foregroundStyle(Site.accent2)
+                    .frame(width: 8)
+                Text("Core").font(.system(size: 14.5, weight: on ? .semibold : .medium))
+                Spacer()
+                Text("\(brain.memories.filter(\.isPinned).count)").font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Site.ink3)
+            }
+            .foregroundStyle(on ? Site.ink : Site.ink2)
+            .padding(.horizontal, 14).frame(height: 38)
+            .background(on ? Color.white.opacity(0.12) : .clear, in: .rect(cornerRadius: 12))
+            .contentShape(.rect)
+        }
+        .buttonStyle(HoverRowStyle(selected: on))
+        .help("The memories every AI loads first")
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func topicRow(_ name: String?, _ title: String, count: Int) -> some View {
+        let on = brain.topic == name && !brain.coreOnly && model.pane == .memories
+        return Button {
+            brain.coreOnly = false
             brain.topic = name
             model.pane = .memories
         } label: {
@@ -369,7 +396,7 @@ struct SidePanel: View {
             HStack {
                 Text(title).font(Site.title(24)).foregroundStyle(Site.ink)
                 Spacer()
-                if model.pane == .memories { SortMenu() }
+                if model.pane == .memories && !brain.coreOnly { SortMenu() }
             }
             .padding(.horizontal, 22).padding(.top, 16).padding(.bottom, 10)
 
@@ -395,7 +422,7 @@ struct SidePanel: View {
 
     private var title: String {
         switch model.pane {
-        case .memories: brain.topic?.capitalized ?? "Memories"
+        case .memories: brain.coreOnly ? "Core" : brain.topic?.capitalized ?? "Memories"
         case .ask: "Ask"
         case .tidy: "Tidy"
         case .questions: "Questions"
@@ -469,7 +496,7 @@ struct MemoryCards: View {
 
     private var list: [Memory] {
         let v = brain.visible
-        guard brain.results == nil else { return v }     // search results stay best first
+        guard brain.results == nil, !brain.coreOnly else { return v }     // search results stay best first, Core in load order
         switch sort {
         case "oldest": return v.reversed()
         case "topic": return v.sorted { $0.category != $1.category ? $0.category < $1.category : ($0.updated_at ?? "") > ($1.updated_at ?? "") }
@@ -485,6 +512,7 @@ struct MemoryCards: View {
                         Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Color(hex: "#ffb25c"))
                             .font(.callout).padding(.bottom, 4)
                     }
+                    if brain.coreOnly && brain.loaded { CoreHeader() }
                     if brain.results != nil, !brain.searching {
                         Text(brain.visible.isEmpty ? "Nothing matches “\(brain.query)”. Try other words."
                              : "\(brain.visible.count) \(brain.visible.count == 1 ? "match" : "matches"), closest first")
@@ -525,6 +553,7 @@ struct MemoryCard: View {
     @State private var hovering = false
     @State private var editing = false
     @State private var confirmForget = false
+    @State private var pinning = false
     @State private var error: String?
 
     private var color: Color { Color(hex: TopicColor.hex(memory.category)) }
@@ -541,6 +570,15 @@ struct MemoryCard: View {
                         Text(memory.category.capitalized).font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(color.mix(with: .white, by: 0.3))
                         Spacer()
+                        if memory.isPinned {
+                            Label("Core", systemImage: "pin.fill")
+                                .font(.system(size: 11, weight: .semibold)).labelStyle(.titleAndIcon)
+                                .foregroundStyle(Site.ink2)
+                                .padding(.horizontal, 7).frame(height: 20)
+                                .background(Color.white.opacity(0.08), in: .capsule)
+                                .help("Pinned to Core")
+                                .accessibilityLabel("Pinned to Core")
+                        }
                         if let score {
                             Capsule().fill(.white.opacity(0.1)).frame(width: 44, height: 4)
                                 .overlay(alignment: .leading) {
@@ -591,6 +629,23 @@ struct MemoryCard: View {
                         .background(Color.white.opacity(0.1), in: .capsule)
                 }
                 .buttonStyle(.plain).foregroundStyle(Site.ink)
+                // Insights never load first, so they can't be pinned (one pinned elsewhere can still be unpinned).
+                if brain.pinsSupported && (memory.isPinned || memory.category != "insight") {
+                    Button {
+                        pinning = true
+                        Task {
+                            do { try await brain.setPinned(memory, !memory.isPinned) } catch { self.error = error.localizedDescription }
+                            pinning = false
+                        }
+                    } label: {
+                        Label(memory.isPinned ? "Unpin" : "Pin to Core", systemImage: memory.isPinned ? "pin.slash" : "pin")
+                            .font(.system(size: 13, weight: .semibold)).padding(.horizontal, 14).frame(height: 34)
+                            .background(Color.white.opacity(0.1), in: .capsule)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Site.ink)
+                    .disabled(pinning)
+                    .help(memory.isPinned ? "Stop loading this first in every AI" : "Load this first in every AI")
+                }
                 Button { confirmForget = true } label: {
                     Text("Forget").font(.system(size: 13, weight: .semibold)).padding(.horizontal, 14).frame(height: 34)
                         .background(Site.danger.opacity(0.12), in: .capsule)
@@ -624,6 +679,55 @@ struct MemoryCard: View {
         }
         .padding(.top, 12)
         .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+}
+
+/// Above the Core list: what it is, and how big it is against the 6,000-character cap.
+struct CoreHeader: View {
+    @Environment(BrainModel.self) private var brain
+
+    var body: some View {
+        let size = brain.coreSize
+        let insights = brain.memories.filter { $0.isPinned && $0.category == "insight" }.count
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Pinned memories are what every AI sees at the start of a chat. Keep it to what you'd want any AI to know.")
+                .font(.system(size: 14)).foregroundStyle(Site.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            if size.count > 0 {
+                HStack(spacing: 10) {
+                    Capsule().fill(.white.opacity(0.1)).frame(width: 72, height: 4)
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(size.chars > BrainModel.coreLimit ? AnyShapeStyle(Site.danger)
+                                           : AnyShapeStyle(LinearGradient(colors: [Site.accent, Site.accent2], startPoint: .leading, endPoint: .trailing)))
+                                .frame(width: 72 * min(1, Double(size.chars) / Double(BrainModel.coreLimit)), height: 4)
+                        }
+                        .accessibilityHidden(true)
+                    Text("\(size.chars.formatted()) of \(BrainModel.coreLimit.formatted()) characters, about \((min(size.chars, BrainModel.coreLimit) / 4).formatted()) of 1,500 tokens.")
+                        .font(.system(size: 13).monospacedDigit()).foregroundStyle(Site.ink2)
+                }
+            }
+            ForEach(notes(size, insights: insights), id: \.self) { n in
+                Text(n).font(.system(size: 13)).foregroundStyle(Site.ink3).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.06), in: .rect(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Site.line2))
+    }
+
+    private func notes(_ size: (count: Int, chars: Int, fit: Int), insights: Int) -> [String] {
+        var out: [String] = []
+        if size.count == 0 {
+            out.append("Nothing pinned yet. Until you pin something, every AI starts with your identity and preference memories. Pick All, select a memory and click Pin to Core.")
+        }
+        if size.count > size.fit {
+            out.append("That's over the limit, so AIs get the oldest \(size.fit) and leave out \(size.count - size.fit). Unpin some to make room.")
+        }
+        if insights > 0 {
+            out.append("Insights never load first, so \(insights == 1 ? "the pinned insight is" : "the \(insights) pinned insights are") left out.")
+        }
+        return out
     }
 }
 
